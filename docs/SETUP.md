@@ -1,0 +1,60 @@
+# Setup guide
+
+This guide installs the local Canvas and OneNote MCP servers for Codex and Claude Code on Windows.
+
+## Before you start
+
+Install or have available:
+
+- Windows PowerShell
+- Git
+- Node.js LTS, which includes npm
+- Python 3
+- Codex CLI and/or Claude Code CLI
+- Desktop OneNote, signed in with your notebooks synced
+- A Canvas personal API token, if your school permits personal tokens and MCP/API use
+
+The Canvas site must be the HTTPS site root, such as `https://school.instructure.com`. The setup script prompts for it and checks that the token can access the account profile before saving it.
+
+## Install both servers
+
+Open PowerShell and run:
+
+```powershell
+git clone https://github.com/argong1/canvas-onenote-local-bridge.git
+cd canvas-onenote-local-bridge; powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+Enter your Canvas URL when prompted. Then enter your personal API token in the secure prompt; PowerShell does not echo the token. The script verifies the token with a read-only profile request, stores it encrypted for your Windows account, installs the pinned `canvas-lms-mcp` package, installs the OneNote PDF reader, and registers the servers with the installed Codex and Claude Code CLIs.
+
+Restart Codex and Claude Code to load their tools. Claude Code can also reconnect `canvas-lms` from its `/mcp` panel. The agents launch these local processes on demand, so no separate server window is needed.
+
+## What Canvas access is enabled
+
+The server is filtered to the student role and exposes Canvas course and assignment tools plus student-facing discussion and quiz tools. It enables the server's opt-in tools for uploading and submitting your own assignment work. Canvas permissions still depend on the token and account.
+
+Irreversible deletion tools are blocked. The setup only checks your profile; it does not submit assignments, post to discussions, start a quiz, or change Canvas content. Assignment submissions may be final or consume an attempt. Review what the agent is about to send and confirm that specific action when prompted.
+
+## Reinstall or update
+
+From the cloned repository, rerun:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+Setup is safe to rerun. It replaces the user-level MCP registrations with paths from the current checkout and asks for a Canvas URL and token again.
+
+## Troubleshooting
+
+- **`Node.js ... is required`:** Install Node.js LTS, open a new PowerShell window, and rerun setup.
+- **`Python 3 is required`:** Install Python 3 and ensure `py -3` or `python` works in PowerShell.
+- **Token verification returns 401 or 403:** Check that the token is current, the URL is correct, and the school allows this token and API access. Create or authorize a token through your institution's approved Canvas process.
+- **The server cannot find the token after setup:** Run setup again under the same Windows account that runs Codex/Claude Code. DPAPI-encrypted tokens can only be read by that Windows user on that machine.
+- **Canvas tools are missing:** Restart the agent or reconnect its `canvas-lms` MCP server.
+- **OneNote reports no notebooks:** Open the Windows desktop OneNote app, sign in, and wait for sync to complete.
+- **A dependency install fails:** Check network access to npm/PyPI, then rerun setup.
+
+## Local files and secrets
+
+The setup stores Canvas configuration under `%LOCALAPPDATA%\CanvasOneNoteBridge\canvas\`. `canvas-token.xml` is encrypted with Windows DPAPI for the current user; `canvas-base-url.txt` contains only the Canvas host. Neither belongs in Git. The package is pinned to version `2.11.1` so the setup does not silently pick up an unrelated future version.
