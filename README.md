@@ -17,6 +17,18 @@ cd canvas-onenote-local-bridge; powershell.exe -NoProfile -ExecutionPolicy Bypas
 
 Setup asks for your Canvas site URL and token. Token input is hidden; the token is verified against Canvas and stored encrypted for your Windows account. It installs the pinned Canvas MCP package, the OneNote PDF reader, and registers both servers with Codex and/or Claude Code. Restart the clients after setup, or reconnect `canvas-lms` in Claude Code's `/mcp` panel.
 
+## Get a Canvas token
+
+For Eastside Prep, the Canvas site is [https://eastsideprep.instructure.com](https://eastsideprep.instructure.com). Sign in there, then:
+
+1. In Canvas global navigation, select **Account**, then **Settings**.
+2. Scroll to **Approved Integrations** and select **+ New Access Token**.
+3. Enter a purpose such as `My local Canvas MCP`, choose an expiration date, and select **Generate Token**. Canvas requires an expiration date for student tokens.
+4. Copy the token when Canvas displays it. Treat it like your password; Canvas may not show it again.
+5. Run `setup.ps1`. At the prompts, enter `https://eastsideprep.instructure.com` and paste the token into the hidden token prompt.
+
+Use a manually generated token only for your own local setup when your school permits this integration method. Instructure documents manual tokens as a testing method, says users must not be asked to generate tokens for an application, and requires OAuth for applications used by multiple users. Canvas Cloud developer keys are issued by an institution administrator. The school must also approve the MCP integration; see the [Canvas API policy](https://www.instructure.com/policies/canvas-api-policy), [Canvas token guidance](https://community.instructure.com/en/kb/articles/662901-how-do-i-manage-api-access-tokens-in-my-user-account), and [Canvas OAuth guidance](https://developerdocs.instructure.com/services/canvas/oauth2/file.oauth). For a different school, use its Canvas site and follow its administrator-approved authentication method.
+
 ## Canvas permissions
 
 The Canvas server exposes student actions for assignments, discussions, and quizzes, including uploading and submitting your own assignment work. Canvas itself still enforces the token's permissions. Irreversible deletion tools are blocked. Assignment submissions can be final or consume an attempt, so review the content and confirm the specific submit action when your agent requests it.
