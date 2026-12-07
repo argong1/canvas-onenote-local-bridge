@@ -10,8 +10,7 @@ Clone the repository, then run the setup script:
 
 ```powershell
 git clone https://github.com/argong1/onenote-local-bridge.git
-cd onenote-local-bridge
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
+cd onenote-local-bridge; powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
 The script installs the small PDF text-reading dependency and registers the bridge with whichever agent CLIs are installed. The registration is user-wide, so the bridge is available across projects. It replaces an existing MCP server named `onenote-local` with this checkout's path, making setup safe to rerun.
