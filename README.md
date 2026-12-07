@@ -1,6 +1,6 @@
 # OneNote Local Bridge for Codex and Claude Code
 
-A small, read-only MCP server that lets Codex and Claude Code search your locally synced OneNote notebooks, read page text, and extract text from attached PDFs, Word files, PowerPoint files, and text files. Nothing is uploaded; the server reads OneNote through the Windows desktop COM API.
+A small, read-only MCP server that lets Codex and Claude Code search your locally synced OneNote notebooks, read page text, and extract text from attached PDFs, Word files, PowerPoint files, and text files. The bridge itself makes no network requests; content you ask it to read is returned to Codex or Claude Code for the model to answer.
 
 ## Quick setup
 
