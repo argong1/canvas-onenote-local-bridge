@@ -1,21 +1,27 @@
-# OneNote Local Bridge for Codex and Claude Code
+# Canvas and OneNote Local Bridge
 
-A small, read-only MCP server that lets Codex and Claude Code search your locally synced OneNote notebooks, read page text, and extract text from attached PDFs, Word files, PowerPoint files, and text files. The bridge itself makes no network requests; content you ask it to read is returned to Codex or Claude Code for the model to answer.
+A pair of local MCP servers for Codex and Claude Code on Windows. Canvas provides student course, assignment, discussion, quiz, and submission tools. OneNote provides search and read access to locally synced notebooks and supported attachments.
+
+The setup script connects both servers to whichever supported agent CLIs are installed. Each server starts on demand when the agent needs it; there is no server window to keep open.
 
 ## Quick setup
 
-Requirements: Windows, desktop OneNote signed in with the notebook synced, Python 3, and at least one of Codex CLI or Claude Code CLI installed and available on `PATH`.
+Requirements: Windows, Node.js LTS with npm, Python 3, desktop OneNote signed in and synced, and at least one of Codex CLI or Claude Code CLI installed on `PATH`. Your Canvas institution must allow API access, and you need a personal Canvas API token.
 
-Clone the repository, then run the setup script:
+Run these two commands in PowerShell:
 
 ```powershell
-git clone https://github.com/argong1/onenote-local-bridge.git
-cd onenote-local-bridge; powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
+git clone https://github.com/argong1/canvas-onenote-local-bridge.git
+cd canvas-onenote-local-bridge; powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
-The script installs the small PDF text-reading dependency and registers the bridge with whichever agent CLIs are installed. The registration is user-wide, so the bridge is available across projects. It replaces an existing MCP server named `onenote-local` with this checkout's path, making setup safe to rerun.
+Setup asks for your Canvas site URL and token. Token input is hidden; the token is verified against Canvas and stored encrypted for your Windows account. It installs the pinned Canvas MCP package, the OneNote PDF reader, and registers both servers with Codex and/or Claude Code. Restart the clients after setup, or reconnect `canvas-lms` in Claude Code's `/mcp` panel.
 
-Restart Codex and Claude Code after setup, or reconnect `onenote-local` from Claude Code's `/mcp` panel. The clients launch the local server automatically when they need its tools; there is no separate server window to keep open.
+## Canvas permissions
+
+The Canvas server exposes student actions for assignments, discussions, and quizzes, including uploading and submitting your own assignment work. Canvas itself still enforces the token's permissions. Irreversible deletion tools are blocked. Assignment submissions can be final or consume an attempt, so review the content and confirm the specific submit action when your agent requests it.
+
+The server does not submit, post, or edit anything during setup. Read [docs/SETUP.md](docs/SETUP.md) for token instructions, exact permissions, and troubleshooting.
 
 ## OneNote tools
 
@@ -23,19 +29,19 @@ Restart Codex and Claude Code after setup, or reconnect `onenote-local` from Cla
 - `search_pages` finds pages by title.
 - `read_page` returns page text and attachment names.
 - `find_attachments` searches attachment filenames and OneNote page locations.
-- `read_pdf` reads an attached PDF by filename. It can also read PDFs with scanned pages by returning a local `.pdf` path for visual reading.
-- `read_attachment` reads a cached PDF, DOCX, PPTX, or TXT by page ID and exact filename.
+- `read_pdf` reads an attached PDF by filename. It can also return a local PDF path for visual reading of scanned pages.
+- `read_attachment` reads cached PDF, DOCX, PPTX, or TXT files by page ID and exact filename.
 
-For a PDF, search with `find_attachments`, then pass the exact returned filename to `read_pdf`. Page ID is not required. If multiple pages have a same-named PDF, use `page_query` to narrow the page, section, or notebook.
+The OneNote bridge uses the Windows desktop app's local COM API. It does not use OneNote web or Microsoft Graph and does not edit or delete notebook content.
 
 ## Troubleshooting
 
-- **No OneNote notebooks or COM errors:** Open desktop OneNote, sign in, and wait for the notebook to sync. The bridge requires the Windows desktop app; it does not use OneNote web or Microsoft Graph.
-- **`Python 3 is required`:** Install Python 3 and ensure `py` or `python` is available in PowerShell, then rerun setup.
-- **PDF text extraction fails:** Rerun `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1` to install `pypdf`.
-- **Tools do not appear:** Restart the agent, or use `/mcp` in Claude Code to reconnect the server.
+- **No OneNote notebooks or COM errors:** Open desktop OneNote, sign in, and wait for notebooks to sync.
+- **Canvas token verification fails:** Confirm the Canvas site URL is the root URL (for example, `https://school.instructure.com`) and the token is valid and allowed by your institution.
+- **Python, Node.js, or agent CLI not found:** Install the missing prerequisite, make sure it is on `PATH`, and rerun setup.
+- **Tools do not appear:** Restart Codex and Claude Code, or reconnect the server in Claude Code's `/mcp` panel.
+- **PDF text extraction fails:** Rerun setup to install `pypdf`.
 
-## Security and scope
+## Security
 
-The MCP tools only list, search, and read local OneNote content. They do not create, edit, or delete pages. The server does not make network requests. The setup script writes MCP configuration to your local Codex and/or Claude Code user settings; those settings are not included in this repository.
-
+Canvas credentials are stored in a Windows DPAPI-encrypted file under your local application data folder and are not written into this repository or passed as a command-line argument. Canvas content is sent to the Canvas site you enter and to the agent when requested. OneNote content is read locally and returned to the agent. Do not commit your token or the generated local settings.
