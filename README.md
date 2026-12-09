@@ -35,6 +35,26 @@ The Canvas server exposes student actions for assignments, discussions, and quiz
 
 The server does not submit, post, or edit anything during setup. Read [docs/SETUP.md](docs/SETUP.md) for token instructions, exact permissions, and troubleshooting.
 
+## Submit a file from disk
+
+The `upload_submission_file` tool takes the file as base64 text inside the tool call, so an agent has to write out every character. That is impractical for slide decks, PDFs, and images. `submit-file.js` reads the file from disk and sends it through the same local Canvas server. Run it from the cloned folder after setup.
+
+Preview first. This reads the assignment and sends nothing:
+
+```powershell
+node .\submit-file.js --course 12345 --assignment 67890 --file "C:\path\to\slides.pptx"
+```
+
+Then add `--submit` to upload and submit:
+
+```powershell
+node .\submit-file.js --course 12345 --assignment 67890 --file "C:\path\to\slides.pptx" --submit
+```
+
+The course and assignment IDs are the two numbers in the assignment's address (`/courses/12345/assignments/67890`). Repeat `--file` to attach several files to one submission. After submitting, the script downloads each file up to 10 MB back from Canvas and checks that it matches your copy. The launcher loads your token as usual; the script never reads it.
+
+If you ask an agent to do this, have it show you the preview and get your approval before it adds `--submit`.
+
 ## OneNote tools
 
 - `list_notebooks` lists local notebooks.
