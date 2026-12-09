@@ -35,6 +35,10 @@ The server is filtered to the student role and exposes Canvas course and assignm
 
 Irreversible deletion tools are blocked. The setup only checks your profile; it does not submit assignments, post to discussions, start a quiz, or change Canvas content. Assignment submissions may be final or consume an attempt. Review what the agent is about to send and confirm that specific action when prompted.
 
+## What OneNote access is enabled
+
+The OneNote server reads the notebooks your desktop app has synced. It can also create new pages with `create_page`; it does not edit or delete existing pages. Review the section, title, and content before approving that action. If you want read-only access, deny `create_page` in your agent's tool permissions.
+
 ## Reinstall or update
 
 From the cloned repository, rerun:

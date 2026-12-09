@@ -1,6 +1,6 @@
 # Canvas and OneNote Local Bridge
 
-A pair of local MCP servers for Codex and Claude Code on Windows. Canvas provides student course, assignment, discussion, quiz, and submission tools. OneNote provides search and read access to locally synced notebooks and supported attachments.
+A pair of local MCP servers for Codex and Claude Code on Windows. Canvas provides student course, assignment, discussion, quiz, and submission tools. OneNote provides search and read access to locally synced notebooks and supported attachments, and can create new pages.
 
 The setup script connects both servers to whichever supported agent CLIs are installed. Each server starts on demand when the agent needs it; there is no server window to keep open.
 
@@ -57,14 +57,18 @@ If you ask an agent to do this, have it show you the preview and get your approv
 
 ## OneNote tools
 
-- `list_notebooks` lists local notebooks.
-- `search_pages` finds pages by title.
-- `read_page` returns page text and attachment names.
+- `list_notebooks` lists local notebooks and their page counts.
+- `search_pages` finds pages by title. Deleted pages are left out.
+- `read_page` returns page text and attachment names. Highlight, bold, and underline appear as `==text==`, `**text**`, and `__text__`.
 - `find_attachments` searches attachment filenames and OneNote page locations.
-- `read_pdf` reads an attached PDF by filename. It can also return a local PDF path for visual reading of scanned pages.
+- `read_pdf` reads an attached PDF by filename. For scanned PDFs it renders up to 50 pages as PNG images in your temporary folder.
 - `read_attachment` reads cached PDF, DOCX, PPTX, or TXT files by page ID and exact filename.
+- `list_sections` lists sections with their full path and whether a page can be created there.
+- `create_page` creates a new page from a section ID, title, and content. In the content, `## Heading` starts a section, `- bullet` makes a list (two spaces per nesting level), and the highlight, bold, and underline markers above are applied.
 
-The OneNote bridge uses the Windows desktop app's local COM API. It does not use OneNote web or Microsoft Graph and does not edit or delete notebook content.
+To keep OneNote responsive, `find_attachments` and `read_pdf` open at most 100 pages per call: pages whose title, section, or notebook match first, then the most recently modified. To reach an attachment on an older page, search by its page title, section, or notebook.
+
+The OneNote bridge uses the Windows desktop app's local COM API. It does not use OneNote web or Microsoft Graph. `create_page` is the only tool that writes: it adds a new page, which OneNote then syncs as usual. It refuses sections that are read-only, locked, deleted, or named with a leading `_` (shared Class Notebook areas), and titles already used in the section. It does not edit or delete existing pages.
 
 ## Troubleshooting
 
@@ -72,7 +76,7 @@ The OneNote bridge uses the Windows desktop app's local COM API. It does not use
 - **Canvas token verification fails:** Confirm the Canvas site URL is the root URL (for example, `https://school.instructure.com`) and the token is valid and allowed by your institution.
 - **Python, Node.js, or agent CLI not found:** Install the missing prerequisite, make sure it is on `PATH`, and rerun setup.
 - **Tools do not appear:** Restart Codex and Claude Code, or reconnect the server in Claude Code's `/mcp` panel.
-- **PDF text extraction fails:** Rerun setup to install `pypdf`.
+- **PDF text extraction fails:** The bridge uses `pdftotext` from Git for Windows first, then Python with `pypdf`. Rerun setup to install `pypdf`.
 
 ## Security
 

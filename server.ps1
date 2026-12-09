@@ -1,55 +1,168 @@
-# Read-only local OneNote MCP bridge for Windows desktop OneNote.
-# Uses the installed OneNote COM API; it never changes notebook content.
+# Local OneNote MCP bridge for Windows desktop OneNote.
+# Uses the installed OneNote COM API. It can read notebooks and create new pages;
+# it never edits or deletes existing pages.
 $ErrorActionPreference = 'Stop'
+# MCP messages are UTF-8. The console defaults to an OEM code page, which would
+# corrupt dashes and accented letters in page text.
+$script:Utf8 = New-Object System.Text.UTF8Encoding($false)
+$script:StdIn = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $script:Utf8)
+$script:StdOut = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $script:Utf8)
 $script:App = $null
 $script:Namespace = 'http://schemas.microsoft.com/office/onenote/2013/onenote'
+# The hierarchy (all notebooks/sections/pages) is cached as plain XML text so repeated
+# list/search calls don't make OneNote re-walk every notebook each time.
+$script:HierarchyXml = $null
+$script:HierarchyFetchedAt = [datetime]::MinValue
+$script:HierarchyCacheSeconds = 30
+# Upper bound on how many pages find_attachments/read_pdf open per call. Opening every
+# page forces OneNote to load every section on its UI thread, which can freeze it.
+$script:MaxPagesScanned = 100
+$script:MaxPagesRendered = 50
 
-function Get-OneNoteHierarchy {
+# The COM connection is opened lazily within a request and released when the request
+# ends (see Close-OneNote in the main loop). Holding it for the life of the bridge kept
+# OneNote running hidden, and left a dead connection behind if OneNote was closed.
+function Connect-OneNote {
     if ($null -eq $script:App) {
         $script:App = New-Object -ComObject OneNote.Application
     }
-    $xmlText = ''
-    $script:App.GetHierarchy('', 4, [ref]$xmlText)
-    return [xml]$xmlText
 }
 
+function Close-OneNote {
+    if ($null -ne $script:App) {
+        try { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($script:App) } catch { }
+        $script:App = $null
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+    }
+}
+
+function Get-OneNoteHierarchy {
+    $age = ((Get-Date) - $script:HierarchyFetchedAt).TotalSeconds
+    if ($null -eq $script:HierarchyXml -or $age -gt $script:HierarchyCacheSeconds) {
+        Connect-OneNote
+        $xmlText = ''
+        $script:App.GetHierarchy('', 4, [ref]$xmlText)
+        $script:HierarchyXml = $xmlText
+        $script:HierarchyFetchedAt = Get-Date
+    }
+    return [xml]$script:HierarchyXml
+}
+
+# Where a section sits. Sections can be nested in section groups (each student's area in
+# a Class Notebook is one), so walk all the way up to the notebook.
+function Get-SectionLocation($Section) {
+    $names = @()
+    $notebook = ''
+    $deleted = $false
+    $writable = $true
+    $node = $Section
+    while ($null -ne $node -and $node.LocalName -in @('Section', 'SectionGroup', 'Notebook')) {
+        $name = $node.GetAttribute('name')
+        if ($node.LocalName -eq 'Notebook') { $notebook = $name } else { $names = @($name) + $names }
+        # Class Notebook shared areas start with "_" (_Content Library, _Collaboration Space).
+        if ($name.StartsWith('_')) { $writable = $false }
+        foreach ($flag in 'isRecycleBin', 'isInRecycleBin', 'isDeletedPages') {
+            if ($node.GetAttribute($flag) -eq 'true') { $deleted = $true }
+        }
+        foreach ($flag in 'readOnly', 'locked') {
+            if ($node.GetAttribute($flag) -eq 'true') { $writable = $false }
+        }
+        $node = $node.ParentNode
+    }
+    return [pscustomobject]@{
+        notebook = $notebook
+        section = $names -join ' / '
+        path = (@($notebook) + $names | Where-Object { $_ }) -join ' / '
+        deleted = $deleted
+        writable = $writable -and -not $deleted
+    }
+}
+
+# All pages except deleted ones.
 function Get-PageRows {
     $doc = Get-OneNoteHierarchy
     $manager = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
     $manager.AddNamespace('one', $script:Namespace)
-    $rows = @()
-    foreach ($page in $doc.SelectNodes('//one:Page', $manager)) {
-        $section = $page.ParentNode
-        $notebook = $section.ParentNode
-        $rows += [pscustomobject]@{
-            id = $page.GetAttribute('ID')
-            title = $page.GetAttribute('name')
-            section = $section.GetAttribute('name')
-            notebook = $notebook.GetAttribute('name')
-            lastModifiedTime = $page.GetAttribute('lastModifiedTime')
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($section in $doc.SelectNodes('//one:Section', $manager)) {
+        $location = Get-SectionLocation $section
+        if ($location.deleted) { continue }
+        foreach ($page in $section.SelectNodes('one:Page', $manager)) {
+            if ($page.GetAttribute('isInRecycleBin') -eq 'true') { continue }
+            $rows.Add([pscustomobject]@{
+                id = $page.GetAttribute('ID')
+                title = $page.GetAttribute('name')
+                section = $location.section
+                notebook = $location.notebook
+                lastModifiedTime = $page.GetAttribute('lastModifiedTime')
+            })
         }
+    }
+    return ,$rows.ToArray()
+}
+
+function Get-NotebookRows {
+    $pages = Get-PageRows
+    $doc = Get-OneNoteHierarchy
+    $manager = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+    $manager.AddNamespace('one', $script:Namespace)
+    $rows = @()
+    foreach ($notebook in $doc.SelectNodes('//one:Notebook', $manager)) {
+        $name = $notebook.GetAttribute('name')
+        $rows += [pscustomobject]@{ name = $name; page_count = @($pages | Where-Object { $_.notebook -eq $name }).Count }
     }
     return ,$rows
 }
 
-function Get-PageText([string]$PageId) {
-    if ($null -eq $script:App) {
-        $script:App = New-Object -ComObject OneNote.Application
+# OneNote stores a text run as inline HTML. Returns plain text, keeping highlight, bold
+# and underline as the same markers create_page accepts.
+function ConvertFrom-OneNoteInline([string]$Html) {
+    $text = [regex]::Replace($Html, '\r?\n', ' ')
+    $text = [regex]::Replace($text, '<br\s*/?>', "`n")
+    $innermostSpan = [regex]'(?is)<span\b([^>]*)>((?:(?!<span\b).)*?)</span>'
+    $toMarkers = [System.Text.RegularExpressions.MatchEvaluator] {
+        param($match)
+        $style = $match.Groups[1].Value
+        $inner = $match.Groups[2].Value
+        $core = $inner.Trim()
+        if ($core -eq '') { return $inner }
+        if ($style -match 'text-decoration:\s*underline') { $core = "__${core}__" }
+        if ($style -match 'font-weight:\s*bold') { $core = "**$core**" }
+        if ($style -match '(mso-highlight|background(-color)?):(?!\s*(none|white|transparent|#ffffff))') { $core = "==$core==" }
+        $lead = $inner.Substring(0, $inner.Length - $inner.TrimStart().Length)
+        $trail = $inner.Substring($inner.TrimEnd().Length)
+        return "$lead$core$trail"
     }
+    while ($innermostSpan.IsMatch($text)) { $text = $innermostSpan.Replace($text, $toMarkers) }
+    $text = [regex]::Replace($text, '<[^>]+>', '')
+    return [System.Net.WebUtility]::HtmlDecode($text)
+}
+
+function Get-PageText([string]$PageId) {
+    Connect-OneNote
     $xmlText = ''
     $script:App.GetPageContent($PageId, [ref]$xmlText, 0)
     [xml]$doc = $xmlText
     $manager = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
     $manager.AddNamespace('one', $script:Namespace)
-    $textParts = @()
-    foreach ($node in $doc.SelectNodes('//one:OE', $manager)) {
-        $part = @($node.SelectNodes('.//one:T|.//one:OCRText', $manager) | ForEach-Object { $_.InnerText }) -join ''
-        if (-not [string]::IsNullOrWhiteSpace($part)) { $textParts += $part }
+    # Visit each text node exactly once (a parent line must not repeat its nested lines).
+    # Several runs in the same line are joined.
+    $lines = New-Object System.Collections.Generic.List[string]
+    $previousOwner = $null
+    foreach ($node in $doc.SelectNodes('//one:T|//one:OCRText', $manager)) {
+        $isRun = $node.LocalName -eq 'T'
+        $value = if ($isRun) { ConvertFrom-OneNoteInline $node.InnerText } else { $node.InnerText }
+        if ($isRun -and [object]::ReferenceEquals($node.ParentNode, $previousOwner)) {
+            $lines[$lines.Count - 1] += $value
+        } else {
+            $lines.Add($value)
+        }
+        $previousOwner = $node.ParentNode
     }
-    $text = $textParts -join "`n"
-    $title = ''
-    $titleNode = $doc.SelectSingleNode('//one:Title//one:T', $manager)
-    if ($null -ne $titleNode) { $title = $titleNode.InnerText }
+    $text = @($lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join "`n"
+    $titleRuns = @($doc.SelectNodes('//one:Title//one:T', $manager) | ForEach-Object { ConvertFrom-OneNoteInline $_.InnerText })
+    $title = $titleRuns -join ''
     $resources = @()
     foreach ($node in $doc.SelectNodes('//one:InsertedFile|//one:File|//one:Link', $manager)) {
         $attrs = @{}
@@ -79,21 +192,115 @@ function Get-OfficePackageText([string]$Path) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [System.IO.Compression.ZipFile]::OpenRead($Path)
     try {
-        $entries = @($archive.Entries | Where-Object { $_.FullName -match '^word/document\.xml$|^ppt/slides/slide\d+\.xml$' } | Sort-Object FullName)
-        $parts = @()
+        # Sort slides by number, so slide 10 follows slide 9 rather than slide 1.
+        $entries = @($archive.Entries |
+            Where-Object { $_.FullName -match '^word/document\.xml$|^ppt/slides/slide\d+\.xml$' } |
+            Sort-Object { [int]('0' + ($_.FullName -replace '\D', '')) })
+        $parts = New-Object System.Collections.Generic.List[string]
         foreach ($entry in $entries) {
             $stream = $entry.Open()
             try {
                 $xml = New-Object System.Xml.XmlDocument
                 $xml.Load($stream)
-                foreach ($paragraph in $xml.SelectNodes("//*[local-name()='p']")) {
-                    $value = @($paragraph.SelectNodes(".//*[local-name()='t']") | ForEach-Object { $_.InnerText }) -join ''
-                    if (-not [string]::IsNullOrWhiteSpace($value)) { $parts += $value }
+                # Visit each run once, grouped by its nearest paragraph, so text boxes are
+                # not repeated. Word's "Fallback" element is a second copy of a text box.
+                $previousParagraph = $null
+                foreach ($run in $xml.SelectNodes("//*[local-name()='t'][not(ancestor::*[local-name()='Fallback'])]")) {
+                    $paragraph = $run.SelectSingleNode("ancestor::*[local-name()='p'][1]")
+                    if ($null -ne $paragraph -and [object]::ReferenceEquals($paragraph, $previousParagraph)) {
+                        $parts[$parts.Count - 1] += $run.InnerText
+                    } else {
+                        $parts.Add($run.InnerText)
+                    }
+                    $previousParagraph = $paragraph
                 }
             } finally { $stream.Dispose() }
         }
-        return ($parts -join "`n")
+        return (@($parts | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join "`n")
     } finally { $archive.Dispose() }
+}
+
+# Prefers pdftotext (installed with Git for Windows); falls back to Python with pypdf.
+function Get-PdfText([string]$Path) {
+    $outFile = Join-Path $env:TEMP ("onenote-bridge-" + [guid]::NewGuid().ToString('N') + '.txt')
+    # Native tools write warnings to stderr; keep them from cutting the call short.
+    $ErrorActionPreference = 'Continue'
+    try {
+        $problems = @()
+        $candidates = @((Get-Command pdftotext.exe -ErrorAction SilentlyContinue).Source)
+        foreach ($root in $env:ProgramFiles, (Join-Path $env:LOCALAPPDATA 'Programs')) {
+            $candidates += Join-Path $root 'Git\mingw64\bin\pdftotext.exe'
+        }
+        $pdftotext = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+        if ($pdftotext) {
+            $log = (& $pdftotext -enc UTF-8 $Path $outFile 2>&1 | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0) { return [IO.File]::ReadAllText($outFile) }
+            $problems += "pdftotext: $log"
+        } else {
+            $problems += 'pdftotext was not found (it comes with Git for Windows).'
+        }
+        $python = Get-Command py -ErrorAction SilentlyContinue
+        $prefix = @('-3')
+        if ($null -eq $python) {
+            $python = Get-Command python -ErrorAction SilentlyContinue
+            $prefix = @()
+        }
+        if ($python) {
+            $extractor = Join-Path $PSScriptRoot 'extract_pdf.py'
+            $log = @(& $python.Source @prefix $extractor $Path $outFile 2>&1 | ForEach-Object { "$_" })
+            if ($LASTEXITCODE -eq 0) { return [IO.File]::ReadAllText($outFile) }
+            # The last line of a Python traceback names the actual error.
+            $problems += "Python: $($log | Select-Object -Last 1)"
+        } else {
+            $problems += 'Python 3 was not found.'
+        }
+        throw "PDF text extraction failed. $($problems -join ' ')"
+    } finally {
+        Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Renders pages of a scanned PDF to PNG files with the PDF renderer built into Windows.
+function Export-PdfPageImages([string]$Path, [string]$CacheName) {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+    $null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType = WindowsRuntime]
+    $null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+    $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 }
+    $forResult = $asTask | Where-Object { $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
+    $forAction = $asTask | Where-Object { $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' } | Select-Object -First 1
+    $await = {
+        param($Operation, [type]$Type)
+        $task = $forResult.MakeGenericMethod($Type).Invoke($null, @($Operation))
+        [void]$task.Wait()
+        $task.Result
+    }
+
+    $fullPath = (Get-Item -LiteralPath $Path).FullName
+    $file = & $await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($fullPath)) ([Windows.Storage.StorageFile])
+    $pdf = & $await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+    $folder = Join-Path $env:TEMP "onenote-bridge-pages-$CacheName-$((Get-Item -LiteralPath $Path).Length)"
+    [void](New-Item -ItemType Directory -Force -Path $folder)
+    $images = @()
+    $count = [Math]::Min([int]$pdf.PageCount, $script:MaxPagesRendered)
+    for ($i = 0; $i -lt $count; $i++) {
+        $page = $pdf.GetPage($i)
+        $memory = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+        try {
+            $options = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+            $options.DestinationWidth = 1400
+            [void]$forAction.Invoke($null, @($page.RenderToStreamAsync($memory, $options))).Wait()
+            $image = Join-Path $folder ('page-{0:d3}.png' -f ($i + 1))
+            $source = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($memory.GetInputStreamAt(0))
+            $target = [IO.File]::Create($image)
+            try { $source.CopyTo($target) } finally { $target.Dispose(); $source.Dispose() }
+            $images += $image
+        } finally {
+            $memory.Dispose()
+            $page.Dispose()
+        }
+    }
+    return [pscustomobject]@{ page_count = [int]$pdf.PageCount; images = $images }
 }
 
 function Read-OneNoteAttachment([string]$PageId, [string]$AttachmentName) {
@@ -122,7 +329,11 @@ function Read-OneNoteAttachment([string]$PageId, [string]$AttachmentName) {
     $workingPath = $resolved
     $temporaryCopy = $null
     if ([IO.Path]::GetExtension($resolved).ToLowerInvariant() -ne $extension) {
-        $temporaryCopy = Join-Path $env:TEMP ("onenote-bridge-" + [guid]::NewGuid().ToString('N') + $extension)
+        # The same attachment reuses one name, so copies of scanned PDFs don't pile up.
+        $copyName = 'onenote-bridge-{0}-{1}{2}' -f [IO.Path]::GetFileNameWithoutExtension($resolved), (Get-Item -LiteralPath $resolved -Force).Length, $extension
+        $temporaryCopy = Join-Path $env:TEMP $copyName
+        # Replace any earlier copy first: it can be read-only, like OneNote's cache files.
+        if (Test-Path -LiteralPath $temporaryCopy) { Remove-Item -LiteralPath $temporaryCopy -Force }
         Copy-Item -LiteralPath $resolved -Destination $temporaryCopy
         $workingPath = $temporaryCopy
     }
@@ -131,18 +342,11 @@ function Read-OneNoteAttachment([string]$PageId, [string]$AttachmentName) {
     if ($extension -in @('.docx', '.pptx')) {
         $body = Get-OfficePackageText $workingPath
     } elseif ($extension -eq '.txt') {
-        $body = Get-Content -LiteralPath $workingPath -Raw
+        # Reads UTF-8 by default. (Get-Content assumes the ANSI code page and returns a
+        # string that serializes to JSON as an object.)
+        $body = [IO.File]::ReadAllText($workingPath)
     } elseif ($extension -eq '.pdf') {
-        $extractor = Join-Path $PSScriptRoot 'extract_pdf.py'
-        $pythonCommand = Get-Command py -ErrorAction SilentlyContinue
-        $pythonPrefix = @('-3')
-        if ($null -eq $pythonCommand) {
-            $pythonCommand = Get-Command python -ErrorAction SilentlyContinue
-            $pythonPrefix = @()
-        }
-        if ($null -eq $pythonCommand) { throw 'Python 3 is required to read PDF attachments. Install Python 3 and rerun the bridge setup.' }
-        $body = (& $pythonCommand.Source @pythonPrefix $extractor $workingPath 2>&1 | Out-String)
-        if ($LASTEXITCODE -ne 0) { throw "PDF text extraction failed: $body" }
+        $body = Get-PdfText $workingPath
     } else {
         throw "Unsupported attachment format: $extension"
     }
@@ -152,7 +356,18 @@ function Read-OneNoteAttachment([string]$PageId, [string]$AttachmentName) {
     if ($keepTemporaryPdf) { $sourcePath = $workingPath }
     $status = 'text_extracted'
     if (-not $hasText) { $status = 'no_text_layer' }
-    return [pscustomobject]@{ page_id=$PageId; name=$AttachmentName; format=$extension; text=$body; extraction_status=$status; visual_read_path=$sourcePath }
+    $result = [ordered]@{ page_id=$PageId; name=$AttachmentName; format=$extension; text=$body; extraction_status=$status; visual_read_path=$sourcePath }
+    if ($extension -eq '.pdf' -and -not $hasText) {
+        try {
+            $rendered = Export-PdfPageImages $workingPath ([IO.Path]::GetFileNameWithoutExtension($resolved))
+            $result.page_count = $rendered.page_count
+            $result.page_images = @($rendered.images)
+            $result.note = "Scanned PDF with no text layer. Open the page_images files to read it ($(@($rendered.images).Count) of $($rendered.page_count) pages rendered)."
+        } catch {
+            $result.note = "Scanned PDF with no text layer, and its pages could not be rendered: $($_.Exception.Message)"
+        }
+    }
+    return [pscustomobject]$result
     } finally {
         if (-not $keepTemporaryPdf -and $null -ne $temporaryCopy -and (Test-Path -LiteralPath $temporaryCopy)) {
             Remove-Item -LiteralPath $temporaryCopy -Force -ErrorAction SilentlyContinue
@@ -161,18 +376,38 @@ function Read-OneNoteAttachment([string]$PageId, [string]$AttachmentName) {
 }
 
 function Find-OneNoteAttachments([string]$Query) {
-    $matches = @()
-    foreach ($row in (Get-PageRows)) {
-        $pageMatches = [string]::IsNullOrWhiteSpace($Query) -or
-            $row.title -like "*$Query*" -or $row.section -like "*$Query*" -or $row.notebook -like "*$Query*"
-        $page = Get-PageText $row.id
+    $found = @()
+    # Get-PageRows already returns an array (via the unary comma); don't wrap it in @().
+    $rows = Get-PageRows
+    $hasQuery = -not [string]::IsNullOrWhiteSpace($Query)
+    # Pages whose title/section/notebook match come first, then the most recently
+    # modified pages; only the first $script:MaxPagesScanned are opened.
+    $locationRows = @()
+    $otherRows = @()
+    # Escape so characters such as [ ] in a query are matched literally.
+    $pattern = '*' + [System.Management.Automation.WildcardPattern]::Escape($Query) + '*'
+    $pagesFailed = 0
+    foreach ($row in $rows) {
+        if ($hasQuery -and ($row.title -like $pattern -or $row.section -like $pattern -or $row.notebook -like $pattern)) {
+            $locationRows += $row
+        } else {
+            $otherRows += $row
+        }
+    }
+    $ordered = @($locationRows) + @($otherRows | Sort-Object lastModifiedTime -Descending)
+    $toScan = @($ordered | Select-Object -First $script:MaxPagesScanned)
+    foreach ($row in $toScan) {
+        $pageMatches = (-not $hasQuery) -or
+            $row.title -like $pattern -or $row.section -like $pattern -or $row.notebook -like $pattern
+        # One page that cannot be opened (still syncing, locked) must not fail the search.
+        try { $page = Get-PageText $row.id } catch { $pagesFailed++; continue }
         foreach ($resource in $page.resources) {
             if ($resource.type -ne 'InsertedFile') { continue }
             $name = [string]$resource.attributes['preferredName']
             if ([string]::IsNullOrWhiteSpace($name)) { $name = [IO.Path]::GetFileName([string]$resource.attributes['pathSource']) }
-            $nameMatches = [string]::IsNullOrWhiteSpace($Query) -or $name -like "*$Query*"
+            $nameMatches = (-not $hasQuery) -or $name -like $pattern
             if ($pageMatches -or $nameMatches) {
-                $matches += [pscustomobject]@{
+                $found += [pscustomobject]@{
                     page_id = $row.id
                     page_title = $row.title
                     section = $row.section
@@ -184,30 +419,170 @@ function Find-OneNoteAttachments([string]$Query) {
             }
         }
     }
-    return ,$matches
+    $notScanned = $rows.Count - $toScan.Count
+    $note = ''
+    if ($notScanned -gt 0) {
+        $note = "Only the $($toScan.Count) best-matching or most recently modified pages were opened; $notScanned older pages were skipped. Use a query that matches the page title, section, or notebook to reach older pages."
+    }
+    if ($pagesFailed -gt 0) { $note = "$note $pagesFailed page(s) could not be opened.".Trim() }
+    return [pscustomobject]@{
+        matches = @($found)
+        pages_scanned = $toScan.Count
+        pages_not_scanned = $notScanned
+        note = $note
+    }
 }
 
 function Read-OneNotePdf([string]$Query, [string]$AttachmentName) {
-    $matches = @(Find-OneNoteAttachments $Query | Where-Object {
+    $search = Find-OneNoteAttachments $Query
+    $found = @($search.matches | Where-Object {
         $_.format -eq '.pdf' -and $_.name -ieq $AttachmentName
     })
-    if ($matches.Count -eq 0) { throw "No PDF named '$AttachmentName' matched the page search '$Query'. Use find_attachments to see available names." }
-    if ($matches.Count -gt 1) {
-        $locations = @($matches | ForEach-Object { "'$($_.name)' on '$($_.page_title)' ($($_.notebook) / $($_.section))" }) -join '; '
+    if ($found.Count -eq 0) {
+        $hint = 'Use find_attachments to see available names.'
+        if ($search.pages_not_scanned -gt 0) { $hint = "$($search.note) $hint" }
+        throw "No PDF named '$AttachmentName' matched the page search '$Query'. $hint"
+    }
+    if ($found.Count -gt 1) {
+        $locations = @($found | ForEach-Object { "'$($_.name)' on '$($_.page_title)' ($($_.notebook) / $($_.section))" }) -join '; '
         throw "More than one matching PDF was found. Narrow page_query. Matches: $locations"
     }
-    return Read-OneNoteAttachment $matches[0].page_id $matches[0].name
+    return Read-OneNoteAttachment $found[0].page_id $found[0].name
+}
+
+function Get-SectionRows {
+    $doc = Get-OneNoteHierarchy
+    $manager = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+    $manager.AddNamespace('one', $script:Namespace)
+    $rows = @()
+    foreach ($section in $doc.SelectNodes('//one:Section', $manager)) {
+        $location = Get-SectionLocation $section
+        $rows += [pscustomobject]@{
+            id = $section.GetAttribute('ID')
+            path = $location.path
+            writable = $location.writable
+        }
+    }
+    return ,$rows
+}
+
+# Turns one line of note markup into the inline HTML OneNote accepts inside a text run.
+function ConvertTo-OneNoteInline([string]$Text) {
+    $html = $Text.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
+    # A marker must touch its text, so "a == b and c == d" is left alone.
+    $html = [regex]::Replace($html, '==(?=\S)(.+?)(?<=\S)==', '<span style="background:yellow;mso-highlight:yellow">$1</span>')
+    $html = [regex]::Replace($html, '\*\*(?=\S)(.+?)(?<=\S)\*\*', '<span style="font-weight:bold">$1</span>')
+    $html = [regex]::Replace($html, '__(?=\S)(.+?)(?<=\S)__', '<span style="text-decoration:underline">$1</span>')
+    return $html
+}
+
+function Add-OneNoteElement($Parent, [string]$Name) {
+    $child = $Parent.OwnerDocument.CreateElement('one', $Name, $script:Namespace)
+    [void]$Parent.AppendChild($child)
+    return $child
+}
+
+function Add-OneNoteLine($Container, [string]$Html, [bool]$Bullet) {
+    $oe = Add-OneNoteElement $Container 'OE'
+    if ($Bullet) {
+        $list = Add-OneNoteElement $oe 'List'
+        $mark = Add-OneNoteElement $list 'Bullet'
+        $mark.SetAttribute('bullet', '2')
+    }
+    $run = Add-OneNoteElement $oe 'T'
+    [void]$run.AppendChild($oe.OwnerDocument.CreateCDataSection($Html))
+    return $oe
+}
+
+# Content markup: "## Heading", "- bullet" (two spaces per nesting level), other lines
+# are plain paragraphs. Inline: ==highlight==, **bold**, __underline__.
+function New-OneNotePage([string]$SectionId, [string]$Title, [string]$Content) {
+    if ([string]::IsNullOrWhiteSpace($Title)) { throw 'title is required.' }
+    if ([string]::IsNullOrWhiteSpace($Content)) { throw 'content is required.' }
+    $script:HierarchyXml = $null
+    $sections = Get-SectionRows
+    $section = @($sections | Where-Object { $_.id -eq $SectionId }) | Select-Object -First 1
+    if ($null -eq $section) { throw 'Section not found. Use list_sections to get a section_id.' }
+    if (-not $section.writable) { throw "Refusing to write to a shared, read-only, locked or deleted section: $($section.path)" }
+    $pages = Get-OneNoteHierarchy
+    $manager = New-Object System.Xml.XmlNamespaceManager($pages.NameTable)
+    $manager.AddNamespace('one', $script:Namespace)
+    foreach ($page in $pages.SelectNodes('//one:Page', $manager)) {
+        if ($page.ParentNode.GetAttribute('ID') -eq $SectionId -and $page.GetAttribute('name') -eq $Title -and
+            $page.GetAttribute('isInRecycleBin') -ne 'true') {
+            throw "A page titled '$Title' already exists in $($section.path). Choose another title."
+        }
+    }
+
+    $pageId = ''
+    $script:App.CreateNewPage($SectionId, [ref]$pageId, 0)
+    try {
+        $doc = New-Object System.Xml.XmlDocument
+        $root = $doc.CreateElement('one', 'Page', $script:Namespace)
+        [void]$doc.AppendChild($root)
+        $root.SetAttribute('ID', $pageId)
+        $titleElement = Add-OneNoteElement $root 'Title'
+        [void](Add-OneNoteLine $titleElement (ConvertTo-OneNoteInline $Title) $false)
+        $outline = Add-OneNoteElement $root 'Outline'
+        $position = Add-OneNoteElement $outline 'Position'
+        $position.SetAttribute('x', '36.0')
+        $position.SetAttribute('y', '86.4')
+        $size = Add-OneNoteElement $outline 'Size'
+        $size.SetAttribute('width', '560.0')
+        $size.SetAttribute('height', '20.0')
+        $size.SetAttribute('isSetByUser', 'true')
+        $body = Add-OneNoteElement $outline 'OEChildren'
+
+        $lastAtLevel = @{}
+        $deepest = -1
+        $written = 0
+        foreach ($line in ($Content -split "`r?`n")) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            if ($line -match '^##\s+(.*)$') {
+                if ($written -gt 0) { [void](Add-OneNoteLine $body '' $false) }
+                [void](Add-OneNoteLine $body (ConvertTo-OneNoteInline "**$($Matches[1])**") $false)
+                $lastAtLevel = @{}
+                $deepest = -1
+            } elseif ($line -match '^( *)- (.*)$') {
+                $level = [Math]::Min([int][Math]::Floor($Matches[1].Length / 2), $deepest + 1)
+                $text = $Matches[2]
+                $container = $body
+                if ($level -gt 0) {
+                    $parent = $lastAtLevel[$level - 1]
+                    $container = $parent.SelectSingleNode("*[local-name()='OEChildren']")
+                    if ($null -eq $container) { $container = Add-OneNoteElement $parent 'OEChildren' }
+                }
+                $lastAtLevel[$level] = Add-OneNoteLine $container (ConvertTo-OneNoteInline $text) $true
+                $deepest = $level
+            } else {
+                [void](Add-OneNoteLine $body (ConvertTo-OneNoteInline $line) $false)
+                $lastAtLevel = @{}
+                $deepest = -1
+            }
+            $written++
+        }
+        $script:App.UpdatePageContent($doc.OuterXml)
+    } catch {
+        # Remove only the blank page created above (it goes to the notebook recycle bin).
+        try { $script:App.DeleteHierarchy($pageId) } catch { }
+        throw
+    }
+    $script:HierarchyXml = $null
+    try { $script:App.SyncHierarchy($pageId) } catch { }
+    return [pscustomobject]@{ page_id = $pageId; title = $Title; section = $section.path }
 }
 
 function Send-Result($Id, $Result, $IsError = $false) {
     $payload = @{ jsonrpc = '2.0'; id = $Id; result = $Result }
     if ($IsError) { $payload = @{ jsonrpc = '2.0'; id = $Id; error = $Result } }
-    [Console]::Out.WriteLine(($payload | ConvertTo-Json -Depth 30 -Compress))
-    [Console]::Out.Flush()
+    $script:StdOut.WriteLine(($payload | ConvertTo-Json -Depth 30 -Compress))
+    $script:StdOut.Flush()
 }
 
-while ($null -ne ($line = [Console]::In.ReadLine())) {
+while ($null -ne ($line = $script:StdIn.ReadLine())) {
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    # Cleared so an unreadable line is not answered with the previous request's id.
+    $request = $null
     try {
         $request = $line | ConvertFrom-Json
         switch ($request.method) {
@@ -215,7 +590,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 Send-Result $request.id @{
                     protocolVersion = '2024-11-05'
                     capabilities = @{ tools = @{} }
-                    serverInfo = @{ name = 'local-onenote-readonly'; version = '0.1.0' }
+                    serverInfo = @{ name = 'local-onenote'; version = '0.2.0' }
                 }
             }
             'notifications/initialized' { }
@@ -223,11 +598,13 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             'tools/list' {
                 $toolList = @(
                     @{ name='list_notebooks'; description='List local OneNote notebooks available to the signed-in desktop account (read-only).'; inputSchema=@{ type='object'; properties=@{} } },
-                    @{ name='search_pages'; description='Search local OneNote page titles by text (read-only).'; inputSchema=@{ type='object'; properties=@{ query=@{type='string';description='Text to find in page titles'} }; required=@('query') } },
-                    @{ name='read_page'; description='Read page text plus attachment names and availability from a local OneNote page (read-only).'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID returned by search_pages'} }; required=@('page_id') } },
+                    @{ name='search_pages'; description='Search local OneNote page titles by text (read-only). Deleted pages are left out.'; inputSchema=@{ type='object'; properties=@{ query=@{type='string';description='Text to find in page titles'} }; required=@('query') } },
+                    @{ name='read_page'; description='Read page text plus attachment names and availability from a local OneNote page (read-only). Highlight, bold and underline appear as ==text==, **text**, __text__.'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID returned by search_pages'} }; required=@('page_id') } },
                     @{ name='read_attachment'; description='Read a cached DOCX, PPTX, TXT, or PDF attached to a local OneNote page (read-only).'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID returned by search_pages'}; attachment_name=@{type='string';description='Exact preferredName shown by read_page'} }; required=@('page_id','attachment_name') } }
-                    @{ name='find_attachments'; description='Find files attached to local OneNote pages by filename, page title, section, or notebook. Returns page IDs and exact filenames for read_pdf/read_attachment.'; inputSchema=@{ type='object'; properties=@{ query=@{type='string';description='Text to match against attachment names and OneNote page locations'} }; required=@('query') } }
-                    @{ name='read_pdf'; description='Read a PDF attached in OneNote. Give the exact attachment_name and optionally a page_query such as a class or page title; no page ID is needed. The result reports whether text was extracted; for scanned PDFs it also returns visual_read_path, a real .pdf path for Codex PDF visual reading.'; inputSchema=@{ type='object'; properties=@{ attachment_name=@{type='string';description='Exact PDF filename, e.g. New Criticism.pdf'}; page_query=@{type='string';description='Optional text to narrow the OneNote page title, section, or notebook'} }; required=@('attachment_name') } }
+                    @{ name='find_attachments'; description='Find files attached to local OneNote pages by filename, page title, section, or notebook. Returns page IDs and exact filenames for read_pdf/read_attachment. Opens at most 100 pages per call (location matches first, then most recently modified); pages_not_scanned and note report what was skipped.'; inputSchema=@{ type='object'; properties=@{ query=@{type='string';description='Text to match against attachment names and OneNote page locations'} }; required=@('query') } }
+                    @{ name='read_pdf'; description='Read a PDF attached in OneNote. Give the exact attachment_name and optionally a page_query such as a class or page title; no page ID is needed. The result reports whether text was extracted; for scanned PDFs it also returns page_images (PNG files to open and read) and visual_read_path, a .pdf copy.'; inputSchema=@{ type='object'; properties=@{ attachment_name=@{type='string';description='Exact PDF filename, e.g. New Criticism.pdf'}; page_query=@{type='string';description='Optional text to narrow the OneNote page title, section, or notebook'} }; required=@('attachment_name') } }
+                    @{ name='list_sections'; description='List OneNote sections with their full path (notebook / section group / section), ID, and whether create_page may write there.'; inputSchema=@{ type='object'; properties=@{} } }
+                    @{ name='create_page'; description='Create a new page in a OneNote section. Never edits or deletes existing pages, and refuses shared Class Notebook areas, read-only sections, and duplicate titles. Content markup: "## Heading", "- bullet" with two spaces per nesting level, other lines are paragraphs; inline ==highlight==, **bold**, __underline__.'; inputSchema=@{ type='object'; properties=@{ section_id=@{type='string';description='Section ID returned by list_sections'}; title=@{type='string';description='Page title'}; content=@{type='string';description='Page body in the markup described above'} }; required=@('section_id','title','content') } }
                 )
                 Send-Result $request.id @{ tools = $toolList }
             }
@@ -235,16 +612,14 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 $name = $request.params.name
                 $argumentsObject = $request.params.arguments
                 if ($name -eq 'list_notebooks') {
-                    $pages = Get-PageRows
-                    $notebooks = @($pages | Group-Object notebook | ForEach-Object {
-                        [pscustomobject]@{ name=$_.Name; page_count=$_.Count }
-                    })
-                    $data = $notebooks | ConvertTo-Json -Depth 10 -Compress
+                    $notebooks = Get-NotebookRows
+                    $data = ConvertTo-Json -InputObject @($notebooks) -Depth 10 -Compress
                 } elseif ($name -eq 'search_pages') {
-                    $query = [string]$argumentsObject.query
+                    $pattern = '*' + [System.Management.Automation.WildcardPattern]::Escape([string]$argumentsObject.query) + '*'
                     $pages = Get-PageRows
-                    $matches = @($pages | Where-Object { $_.title -like "*$query*" })
-                    $data = $matches | ConvertTo-Json -Depth 10 -Compress
+                    $hits = @($pages | Where-Object { $_.title -like $pattern })
+                    # -InputObject keeps zero or one result a JSON list.
+                    $data = ConvertTo-Json -InputObject $hits -Depth 10 -Compress
                 } elseif ($name -eq 'read_page') {
                     $page = Get-PageText ([string]$argumentsObject.page_id)
                     $data = $page | ConvertTo-Json -Depth 10 -Compress
@@ -256,6 +631,12 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 } elseif ($name -eq 'read_pdf') {
                     $page = Read-OneNotePdf ([string]$argumentsObject.page_query) ([string]$argumentsObject.attachment_name)
                     $data = $page | ConvertTo-Json -Depth 10 -Compress
+                } elseif ($name -eq 'list_sections') {
+                    $sections = Get-SectionRows
+                    $data = ConvertTo-Json -InputObject $sections -Depth 10 -Compress
+                } elseif ($name -eq 'create_page') {
+                    $created = New-OneNotePage ([string]$argumentsObject.section_id) ([string]$argumentsObject.title) ([string]$argumentsObject.content)
+                    $data = $created | ConvertTo-Json -Depth 10 -Compress
                 } else {
                     throw "Unknown tool: $name"
                 }
@@ -271,6 +652,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         if ($null -ne $request.id) {
             Send-Result $request.id @{ content = @(@{ type='text'; text=$_.Exception.Message }); isError=$true }
         }
+    } finally {
+        Close-OneNote
     }
 }
-
