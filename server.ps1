@@ -122,11 +122,17 @@ function Get-NotebookRows {
     return ,$rows
 }
 
-# OneNote stores a text run as inline HTML. Returns plain text, keeping highlight, bold
-# and underline as the same markers create_page accepts.
+# OneNote stores a text run as inline HTML. Returns it as the same markup create_page and
+# edit_page accept, so rewriting a line keeps its formatting.
 function ConvertFrom-OneNoteInline([string]$Html) {
     $text = [regex]::Replace($Html, '\r?\n', ' ')
     $text = [regex]::Replace($text, '<br\s*/?>', "`n")
+    $mark = [string][char]2   # stands in for "<" and ">" in markers while tags are removed
+    # A formatted non-breaking space is still only a space, and back-to-back pieces with the
+    # same style are one piece; otherwise their markers pile up (**a****b**).
+    $text = $text.Replace('&nbsp;', [string][char]0xA0)
+    $twins = [regex]'(?is)<span\b([^>]*)>((?:(?!<span\b|</span>).)*)</span><span\1>'
+    while ($twins.IsMatch($text)) { $text = $twins.Replace($text, '<span$1>$2') }
     $innermostSpan = [regex]'(?is)<span\b([^>]*)>((?:(?!<span\b).)*?)</span>'
     $toMarkers = [System.Text.RegularExpressions.MatchEvaluator] {
         param($match)
@@ -134,16 +140,54 @@ function ConvertFrom-OneNoteInline([string]$Html) {
         $inner = $match.Groups[2].Value
         $core = $inner.Trim()
         if ($core -eq '') { return $inner }
-        if ($style -match 'text-decoration:\s*underline') { $core = "__${core}__" }
+        if ($style -match 'vertical-align:\s*(super|sub)') {
+            $tag = if ($Matches[1] -eq 'super') { 'sup' } else { 'sub' }
+            $core = "${mark}$tag$([char]3)$core${mark}/$tag$([char]3)"
+        }
+        if ($style -match 'text-decoration:[^;''"]*underline') { $core = "__${core}__" }
         if ($style -match 'font-weight:\s*bold') { $core = "**$core**" }
-        if ($style -match '(mso-highlight|background(-color)?):(?!\s*(none|white|transparent|#ffffff))') { $core = "==$core==" }
+        if ($style -match 'font-style:\s*italic') { $core = "*$core*" }
+        if ($style -match 'text-decoration:[^;''"]*line-through') { $core = "~~$core~~" }
+        if ($style -match '(?<![-\w])color:\s*(#[0-9a-fA-F]{6}|[a-zA-Z]+)') {
+            $color = $Matches[1]
+            if ($color -notin @('black', '#000000', 'windowtext', 'automatic', 'inherit')) { $core = "{color:$color}$core{/color}" }
+        }
+        if ($style -match '(?:mso-highlight|background(?:-color)?):\s*(#[0-9a-fA-F]{6}|[a-zA-Z]+)') {
+            $back = $Matches[1]
+            if ($back -in @('yellow', '#ffff00')) { $core = "==$core==" }
+            elseif ($back -notin @('none', 'white', 'transparent', '#ffffff')) { $core = "{bg:$back}$core{/bg}" }
+        }
         $lead = $inner.Substring(0, $inner.Length - $inner.TrimStart().Length)
         $trail = $inner.Substring($inner.TrimEnd().Length)
         return "$lead$core$trail"
     }
     while ($innermostSpan.IsMatch($text)) { $text = $innermostSpan.Replace($text, $toMarkers) }
+    $toLink = [System.Text.RegularExpressions.MatchEvaluator] {
+        param($match)
+        $url = ($match.Groups[1].Value + $match.Groups[2].Value).Replace('(', '%28').Replace(')', '%29').Replace(' ', '%20')
+        $label = [regex]::Replace($match.Groups[3].Value, '<[^>]+>', '').Replace('[', '\[').Replace(']', '\]')
+        return "[$label]($url)"
+    }
+    $text = [regex]::Replace($text, '(?is)<a\b[^>]*?href\s*=\s*(?:"([^"]*)"|''([^'']*)'')[^>]*>(.*?)</a>', $toLink)
     $text = [regex]::Replace($text, '<[^>]+>', '')
+    $text = $text.Replace($mark, '<').Replace([string][char]3, '>')
     return [System.Net.WebUtility]::HtmlDecode($text)
+}
+
+# OneNote moves formatting that covers a whole run (color in particular) out of the text
+# onto the run's or the line's style attribute, so it is added back around the markup.
+$script:LineStyle = '(?i)(?<![-\w])(color|font-weight|font-style|text-decoration|background(-color)?|mso-highlight)\s*:[^;]*;?'
+function Add-StyleMarkers([string]$Value, [string]$Style) {
+    $style = @([regex]::Matches($Style, $script:LineStyle) | ForEach-Object { $_.Value.TrimEnd(';') }) -join ';'
+    if ($Value.Contains('{color:')) { $style = $style -replace '(?i)(?<![-\w])color\s*:[^;]*;?', '' }
+    if (-not $style -or $Value.Trim() -eq '') { return $Value }
+    $mark = [string][char]4
+    return (ConvertFrom-OneNoteInline "<span style='$style'>$mark</span>").Replace($mark, $Value)
+}
+
+function Get-LineMarkup($Line) {
+    $value = @($Line.SelectNodes("*[local-name()='T']") | ForEach-Object { Add-StyleMarkers (ConvertFrom-OneNoteInline $_.InnerText) $_.GetAttribute('style') }) -join ''
+    return Add-StyleMarkers $value $Line.GetAttribute('style')
 }
 
 # Fingerprint of a page's lines (text, order, indentation, bullets) and loose objects,
@@ -154,7 +198,7 @@ function Get-PageRevision($Doc) {
     $parts = @(foreach ($oe in $Doc.SelectNodes("//*[local-name()='OE']")) {
         $depth = $oe.SelectNodes("ancestor::*[local-name()='OE']").Count
         $bullet = $null -ne $oe.SelectSingleNode("*[local-name()='List']")
-        $oe.GetAttribute('objectID') + "|$depth|$bullet|" + (@($oe.SelectNodes("*[local-name()='T']") | ForEach-Object { $_.InnerText }) -join '')
+        $oe.GetAttribute('objectID') + "|$depth|$bullet|$($oe.GetAttribute('style'))|" + (@($oe.SelectNodes("*[local-name()='T']") | ForEach-Object { $_.GetAttribute('style') + $_.InnerText }) -join '')
     })
     $parts += @($Doc.DocumentElement.ChildNodes | Where-Object { $_.GetAttribute('objectID') } | ForEach-Object { $_.GetAttribute('objectID') })
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -169,7 +213,7 @@ function Get-PageLines($Doc) {
         $number++
         $runs = @($oe.SelectNodes("*[local-name()='T']"))
         if ($runs.Count -gt 0) {
-            $value = @($runs | ForEach-Object { ConvertFrom-OneNoteInline $_.InnerText }) -join ''
+            $value = Get-LineMarkup $oe
         } else {
             $kind = @($oe.ChildNodes | Where-Object { $_.LocalName -in @('Image', 'Table', 'InsertedFile', 'MediaFile', 'InkDrawing', 'InkWord') }) | Select-Object -First 1
             $value = if ($null -ne $kind) { "[$($kind.LocalName)]" } else { '' }
@@ -196,12 +240,10 @@ function Get-PageText([string]$PageId, [switch]$WithLines) {
     $lines = New-Object System.Collections.Generic.List[string]
     $previousOwner = $null
     foreach ($node in $doc.SelectNodes('//one:T|//one:OCRText', $manager)) {
-        $isRun = $node.LocalName -eq 'T'
-        $value = if ($isRun) { ConvertFrom-OneNoteInline $node.InnerText } else { $node.InnerText }
-        if ($isRun -and [object]::ReferenceEquals($node.ParentNode, $previousOwner)) {
-            $lines[$lines.Count - 1] += $value
-        } else {
-            $lines.Add($value)
+        if ($node.LocalName -ne 'T') {
+            $lines.Add($node.InnerText)
+        } elseif (-not [object]::ReferenceEquals($node.ParentNode, $previousOwner)) {
+            $lines.Add((Get-LineMarkup $node.ParentNode))
         }
         $previousOwner = $node.ParentNode
     }
@@ -521,12 +563,46 @@ function Get-SectionRows {
 }
 
 # Turns one line of note markup into the inline HTML OneNote accepts inside a text run.
+# ==highlight== {bg:#00ff00}other highlight{/bg} {color:red}text{/color} **bold** *italic*
+# __underline__ ~~strikethrough~~ <sup>x</sup> <sub>x</sub> [text](https://...)
+# A backslash keeps a marker character literal, e.g. \*not italic\*.
 function ConvertTo-OneNoteInline([string]$Text) {
-    $html = $Text.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
+    # Finished pieces are set aside so later rules cannot alter them (a URL with "__").
+    $pieces = New-Object System.Collections.Generic.List[string]
+    $slot = [string][char]1
+    $toLink = [System.Text.RegularExpressions.MatchEvaluator] {
+        param($match)
+        $url = $match.Groups[2].Value.Replace('&', '&amp;').Replace('"', '%22').Replace('<', '%3C').Replace('>', '%3E')
+        $label = ConvertTo-OneNoteInline $match.Groups[1].Value
+        $pieces.Add("<a href=`"$url`">$label</a>")
+        return "$slot$($pieces.Count - 1)$slot"
+    }
+    $toLiteral = [System.Text.RegularExpressions.MatchEvaluator] {
+        param($match)
+        $pieces.Add($match.Groups[1].Value)
+        return "$slot$($pieces.Count - 1)$slot"
+    }
+    $work = [regex]::Replace($Text, '(?<!\\)\[((?:\\.|[^\[\]\\])+)\]\(((?:https?|mailto|onenote):[^()\s]*)\)', $toLink)
+    $work = [regex]::Replace($work, '\\([*_~=\[\]{}])', $toLiteral)
+    $html = $work.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
+
+    $color = '(#[0-9a-fA-F]{6}|[a-zA-Z]+)'
     # A marker must touch its text, so "a == b and c == d" is left alone.
-    $html = [regex]::Replace($html, '==(?=\S)(.+?)(?<=\S)==', '<span style="background:yellow;mso-highlight:yellow">$1</span>')
-    $html = [regex]::Replace($html, '\*\*(?=\S)(.+?)(?<=\S)\*\*', '<span style="font-weight:bold">$1</span>')
-    $html = [regex]::Replace($html, '__(?=\S)(.+?)(?<=\S)__', '<span style="text-decoration:underline">$1</span>')
+    $rules = @(
+        @('==(?=\S)(.+?)(?<=\S)==', '<span style="background:yellow;mso-highlight:yellow">$1</span>'),
+        @("\{bg:$color\}(.+?)\{/bg\}", '<span style="background:$1;mso-highlight:$1">$2</span>'),
+        @("\{color:$color\}(.+?)\{/color\}", '<span style="color:$1">$2</span>'),
+        @('&lt;sup&gt;(.+?)&lt;/sup&gt;', '<span style="vertical-align:super">$1</span>'),
+        @('&lt;sub&gt;(.+?)&lt;/sub&gt;', '<span style="vertical-align:sub">$1</span>'),
+        @('\*\*\*(?=[^\s*])(.+?)(?<=[^\s*])\*\*\*', '<span style="font-weight:bold;font-style:italic">$1</span>'),
+        @('\*\*(?=\S)(.+?)(?<=\S)\*\*', '<span style="font-weight:bold">$1</span>'),
+        @('__(?=\S)(.+?)(?<=\S)__', '<span style="text-decoration:underline">$1</span>'),
+        @('~~(?=\S)(.+?)(?<=\S)~~', '<span style="text-decoration:line-through">$1</span>'),
+        # Not inside a word, so 2*3*4 and *args stay as typed.
+        @('(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![\w*])', '<span style="font-style:italic">$1</span>')
+    )
+    foreach ($rule in $rules) { $html = [regex]::Replace($html, $rule[0], $rule[1]) }
+    for ($i = $pieces.Count - 1; $i -ge 0; $i--) { $html = $html.Replace("$slot$i$slot", $pieces[$i]) }
     return $html
 }
 
@@ -548,32 +624,134 @@ function Add-OneNoteLine($Container, [string]$Html, [bool]$Bullet) {
     return $oe
 }
 
-# Content markup: "## Heading", "- bullet" (two spaces per nesting level), other lines
-# are plain paragraphs. Inline: ==highlight==, **bold**, __underline__.
+# Puts a picture from a file on this computer into a line.
+function Add-OneNoteImage($Line, [string]$Path) {
+    # Local drive paths only, so adding a picture never reaches out to the network.
+    if ($Path -notmatch '^[A-Za-z]:[\\/]' -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Image not found. Give the full path of a file on this computer: $Path"
+    }
+    Add-Type -AssemblyName System.Drawing
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $source = New-Object IO.MemoryStream(, $bytes)
+    try { $picture = [Drawing.Image]::FromStream($source) } catch { throw "Not a picture OneNote can take: $Path" }
+    try {
+        $format = 'png'
+        if ($picture.RawFormat.Guid -eq [Drawing.Imaging.ImageFormat]::Jpeg.Guid) {
+            $format = 'jpg'
+        } elseif ($picture.RawFormat.Guid -ne [Drawing.Imaging.ImageFormat]::Png.Guid) {
+            $converted = New-Object IO.MemoryStream
+            $picture.Save($converted, [Drawing.Imaging.ImageFormat]::Png)
+            $bytes = $converted.ToArray()
+        }
+        # Pixels to points, shrunk to fit the width of a normal text box.
+        $width = $picture.Width * 0.75
+        $height = $picture.Height * 0.75
+        if ($width -gt 500) { $height = $height * 500 / $width; $width = 500 }
+    } finally { $picture.Dispose(); $source.Dispose() }
+    $image = Add-OneNoteElement $Line 'Image'
+    $image.SetAttribute('format', $format)
+    $size = Add-OneNoteElement $image 'Size'
+    $size.SetAttribute('width', $width.ToString([Globalization.CultureInfo]::InvariantCulture))
+    $size.SetAttribute('height', $height.ToString([Globalization.CultureInfo]::InvariantCulture))
+    $size.SetAttribute('isSetByUser', 'true')
+    $data = Add-OneNoteElement $image 'Data'
+    $data.InnerText = [Convert]::ToBase64String($bytes)
+}
+
+# Builds a table from "| a | b |" rows. A "|---|---|" second row marks a header row.
+function Add-OneNoteTable($Container, [string[]]$Rows) {
+    $cells = New-Object System.Collections.Generic.List[object]
+    foreach ($row in $Rows) {
+        $inner = $row.Trim()
+        $inner = $inner.Substring(1, $inner.Length - 2)
+        $cells.Add(@([regex]::Split($inner, '(?<!\\)\|') | ForEach-Object { $_.Trim().Replace('\|', '|') }))
+    }
+    $header = $false
+    if ($cells.Count -gt 1 -and @($cells[1] | Where-Object { $_ -notmatch '^:?-+:?$' }).Count -eq 0) {
+        $header = $true
+        $cells.RemoveAt(1)
+    }
+    $columnCount = ($cells | ForEach-Object { @($_).Count } | Measure-Object -Maximum).Maximum
+    $oe = Add-OneNoteElement $Container 'OE'
+    $table = Add-OneNoteElement $oe 'Table'
+    $table.SetAttribute('bordersVisible', 'true')
+    if ($header) { $table.SetAttribute('hasHeaderRow', 'true') }
+    $columns = Add-OneNoteElement $table 'Columns'
+    for ($c = 0; $c -lt $columnCount; $c++) {
+        $column = Add-OneNoteElement $columns 'Column'
+        $column.SetAttribute('index', "$c")
+        $column.SetAttribute('width', '120')
+    }
+    foreach ($values in $cells) {
+        $rowElement = Add-OneNoteElement $table 'Row'
+        for ($c = 0; $c -lt $columnCount; $c++) {
+            $cell = Add-OneNoteElement $rowElement 'Cell'
+            $children = Add-OneNoteElement $cell 'OEChildren'
+            $value = if ($c -lt @($values).Count) { @($values)[$c] } else { '' }
+            [void](Add-OneNoteLine $children (ConvertTo-OneNoteInline $value) $false)
+        }
+    }
+    return $oe
+}
+
+# Content markup: "## Heading", "- bullet" (two spaces per nesting level), "| a | b |"
+# table rows, "![](C:\path\picture.png)" pictures; other lines are plain paragraphs.
+# Inline formatting is described at ConvertTo-OneNoteInline.
 function Add-OneNoteContent($Body, [string]$Content) {
     $lastAtLevel = @{}
     $deepest = -1
     $written = 0
-    foreach ($line in ($Content -split "`r?`n")) {
+    $source = @($Content -split "`r?`n")
+    $rowPattern = '^\s*\|.*\|\s*$'
+    $imagePattern = '^!\[[^\]]*\]\((.+)\)\s*$'
+
+    for ($i = 0; $i -lt $source.Count; $i++) {
+        $line = $source[$i]
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         if ($line -match '^##\s+(.*)$') {
             if ($written -gt 0) { [void](Add-OneNoteLine $Body '' $false) }
             [void](Add-OneNoteLine $Body (ConvertTo-OneNoteInline "**$($Matches[1])**") $false)
             $lastAtLevel = @{}
             $deepest = -1
-        } elseif ($line -match '^( *)- (.*)$') {
-            $level = [Math]::Min([int][Math]::Floor($Matches[1].Length / 2), $deepest + 1)
-            $text = $Matches[2]
-            $container = $Body
-            if ($level -gt 0) {
-                $parent = $lastAtLevel[$level - 1]
-                $container = $parent.SelectSingleNode("*[local-name()='OEChildren']")
-                if ($null -eq $container) { $container = Add-OneNoteElement $parent 'OEChildren' }
-            }
-            $lastAtLevel[$level] = Add-OneNoteLine $container (ConvertTo-OneNoteInline $text) $true
-            $deepest = $level
+            $written++
+            continue
+        }
+
+        $indent = $line.Length - $line.TrimStart().Length
+        $text = $line.TrimStart()
+        $bullet = $text.StartsWith('- ')
+        if ($bullet) { $text = $text.Substring(2) }
+        $isTable = -not $bullet -and $line -match $rowPattern
+        $isImage = $text -match $imagePattern
+        $imagePath = if ($isImage) { $Matches[1] } else { '' }
+
+        # Bullets nest by indentation; an indented table or picture sits under a bullet.
+        $level = 0
+        if ($bullet -or $isTable -or $isImage) { $level = [Math]::Min([int][Math]::Floor($indent / 2), $deepest + 1) }
+        $container = $Body
+        if ($level -gt 0) {
+            $parent = $lastAtLevel[$level - 1]
+            $container = $parent.SelectSingleNode("*[local-name()='OEChildren']")
+            if ($null -eq $container) { $container = Add-OneNoteElement $parent 'OEChildren' }
+        }
+
+        if ($isTable) {
+            $rows = @($line)
+            while ($i + 1 -lt $source.Count -and $source[$i + 1] -match $rowPattern) { $i++; $rows += $source[$i] }
+            $added = Add-OneNoteTable $container $rows
+        } elseif ($isImage) {
+            $added = Add-OneNoteElement $container 'OE'
+            if ($bullet) { Set-LineBullet $added $true }
+            Add-OneNoteImage $added $imagePath
         } else {
-            [void](Add-OneNoteLine $Body (ConvertTo-OneNoteInline $line) $false)
+            $value = if ($bullet) { $text } else { $line }
+            $added = Add-OneNoteLine $container (ConvertTo-OneNoteInline $value) $bullet
+        }
+
+        if ($bullet) {
+            $lastAtLevel[$level] = $added
+            $deepest = $level
+        } elseif (-not $isTable -and -not $isImage) {
             $lastAtLevel = @{}
             $deepest = -1
         }
@@ -863,10 +1041,16 @@ function Edit-OneNotePage([string]$PageId, [string]$Revision, $Operations) {
                     $runs = @($line.SelectNodes('one:T', $manager))
                     if ($runs.Count -eq 0) { throw "Line $($operation.line) is not text (image, table or file)." }
                     $raw = @($runs | ForEach-Object { $_.InnerText }) -join ''
-                    if ($raw -match '(?i)<a\s|font-style:\s*italic|line-through|vertical-align|(?<![-\w])color:') {
-                        $warnings += "Line $($operation.line) lost a link, italic, color or strikethrough; the backup has the original."
+                    if ($raw -match '(?i)font-family|font-size') {
+                        $warnings += "Line $($operation.line) lost a custom font or size; the backup has the original."
                     }
                     Set-RunHtml $line (ConvertTo-OneNoteInline ([string]$operation.text))
+                    if ($line.GetAttribute('style') -match $script:LineStyle) {
+                        # The new markup decides the formatting. OneNote keeps old line
+                        # formatting on a line it already knows, so write it as a new one.
+                        $line.SetAttribute('style', ($line.GetAttribute('style') -replace $script:LineStyle, ''))
+                        $line.RemoveAttribute('objectID')
+                    }
                 }
                 if ($null -ne $operation.bullet) { Set-LineBullet $line ([bool]$operation.bullet) }
                 Set-Changed $line
@@ -914,7 +1098,7 @@ function Edit-OneNotePage([string]$PageId, [string]$Revision, $Operations) {
                 if ($null -ne $anchor) {
                     foreach ($item in $new) {
                         foreach ($attribute in 'quickStyleIndex', 'style') {
-                            if ($anchor.line.HasAttribute($attribute)) { $item.SetAttribute($attribute, $anchor.line.GetAttribute($attribute)) }
+                            if ($anchor.line.HasAttribute($attribute)) { $item.SetAttribute($attribute, ($anchor.line.GetAttribute($attribute) -replace $script:LineStyle, '')) }
                         }
                     }
                     Add-LinesAt $new $anchor.where $anchor.line
@@ -1003,7 +1187,7 @@ while ($null -ne ($line = $script:StdIn.ReadLine())) {
                 Send-Result $request.id @{
                     protocolVersion = '2024-11-05'
                     capabilities = @{ tools = @{} }
-                    serverInfo = @{ name = 'local-onenote'; version = '0.4.0' }
+                    serverInfo = @{ name = 'local-onenote'; version = '0.5.0' }
                 }
             }
             'notifications/initialized' { }
@@ -1012,13 +1196,13 @@ while ($null -ne ($line = $script:StdIn.ReadLine())) {
                 $toolList = @(
                     @{ name='list_notebooks'; description='List local OneNote notebooks available to the signed-in desktop account (read-only).'; inputSchema=@{ type='object'; properties=@{} } },
                     @{ name='search_pages'; description='Search local OneNote page titles by text (read-only). Deleted pages are left out.'; inputSchema=@{ type='object'; properties=@{ query=@{type='string';description='Text to find in page titles'} }; required=@('query') } },
-                    @{ name='read_page'; description='Read page text, a revision code and numbered lines with indent level (both for edit_page), and attachment names and availability from a local OneNote page (read-only). Highlight, bold and underline appear as ==text==, **text**, __text__.'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID returned by search_pages'} }; required=@('page_id') } },
+                    @{ name='read_page'; description='Read page text, a revision code and numbered lines with indent level (both for edit_page), and attachment names and availability from a local OneNote page (read-only). Formatting appears as markers. Inline: ==highlight==, {bg:green}other highlight{/bg}, {color:red}text{/color}, **bold**, *italic*, __underline__, ~~strikethrough~~, <sup>x</sup>, <sub>x</sub>, [text](https://...).'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID returned by search_pages'} }; required=@('page_id') } },
                     @{ name='read_attachment'; description='Read a cached DOCX, PPTX, TXT, or PDF attached to a local OneNote page (read-only).'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID returned by search_pages'}; attachment_name=@{type='string';description='Exact preferredName shown by read_page'} }; required=@('page_id','attachment_name') } }
                     @{ name='find_attachments'; description='Find files attached to local OneNote pages by filename, page title, section, or notebook. Returns page IDs and exact filenames for read_pdf/read_attachment. Opens at most 100 pages per call (location matches first, then most recently modified); pages_not_scanned and note report what was skipped.'; inputSchema=@{ type='object'; properties=@{ query=@{type='string';description='Text to match against attachment names and OneNote page locations'} }; required=@('query') } }
                     @{ name='read_pdf'; description='Read a PDF attached in OneNote. Give the exact attachment_name and optionally a page_query such as a class or page title; no page ID is needed. The result reports whether text was extracted; for scanned PDFs it also returns page_images (PNG files to open and read) and visual_read_path, a .pdf copy.'; inputSchema=@{ type='object'; properties=@{ attachment_name=@{type='string';description='Exact PDF filename, e.g. New Criticism.pdf'}; page_query=@{type='string';description='Optional text to narrow the OneNote page title, section, or notebook'} }; required=@('attachment_name') } }
                     @{ name='list_sections'; description='List OneNote sections with their full path (notebook / section group / section), ID, whether create_page and edit_page may write there, and whether it is a shared Class Notebook area.'; inputSchema=@{ type='object'; properties=@{} } }
-                    @{ name='create_page'; description='Create a new page in a OneNote section. Refuses read-only, locked or deleted sections and duplicate titles. Pages in shared Class Notebook areas are visible to other people. Content markup: "## Heading", "- bullet" with two spaces per nesting level, other lines are paragraphs; inline ==highlight==, **bold**, __underline__.'; inputSchema=@{ type='object'; properties=@{ section_id=@{type='string';description='Section ID returned by list_sections'}; title=@{type='string';description='Page title'}; content=@{type='string';description='Page body in the markup described above'} }; required=@('section_id','title','content') } }
-                    @{ name='edit_page'; description='Change anything on an existing page. Call read_page first and pass its revision. operations run in order, and line numbers always mean the lines as read_page numbered them: {op:"replace", line, text and/or bullet}; {op:"insert", text, and before, after or under a line (none = end of page)} where text may be several lines in create_page markup; {op:"delete", line} removes the line and everything indented under it; {op:"delete", object} removes a loose image or file; {op:"move", line, before, after or under} moves a line with its sub-lines ("under" indents it); {op:"set_title", text}. The page is backed up first, and the edit is refused if the page changed since read_page. Does not delete whole pages. Pages in shared Class Notebook areas are visible to other people, so only edit them when the user asked for that page.'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID'}; revision=@{type='string';description='revision value returned by read_page'}; operations=@{type='array';items=@{type='object';properties=@{ op=@{type='string';enum=@('replace','insert','delete','move','set_title')}; line=@{type='integer'}; before=@{type='integer'}; after=@{type='integer'}; under=@{type='integer'}; text=@{type='string'}; bullet=@{type='boolean'}; object=@{type='string'} };required=@('op')}} }; required=@('page_id','revision','operations') } }
+                    @{ name='create_page'; description='Create a new page in a OneNote section. Refuses read-only, locked or deleted sections and duplicate titles. Pages in shared Class Notebook areas are visible to other people. Content markup: "## Heading", "- bullet" with two spaces per nesting level, "| a | b |" table rows (a "|---|---|" second row makes a header), "![](C:\full\path.png)" for a picture on this computer, other lines are paragraphs. Inline: ==highlight==, {bg:green}other highlight{/bg}, {color:red}text{/color}, **bold**, *italic*, __underline__, ~~strikethrough~~, <sup>x</sup>, <sub>x</sub>, [text](https://...).'; inputSchema=@{ type='object'; properties=@{ section_id=@{type='string';description='Section ID returned by list_sections'}; title=@{type='string';description='Page title'}; content=@{type='string';description='Page body in the markup described above'} }; required=@('section_id','title','content') } }
+                    @{ name='edit_page'; description='Change anything on an existing page. Call read_page first and pass its revision. operations run in order, and line numbers always mean the lines as read_page numbered them: {op:"replace", line, text and/or bullet}; {op:"insert", text, and before, after or under a line (none = end of page)} where text may be several lines in create_page markup, including tables and pictures (to add or remove table rows or columns, delete the table and insert it again); {op:"delete", line} removes the line and everything indented under it; {op:"delete", object} removes a loose image or file; {op:"move", line, before, after or under} moves a line with its sub-lines ("under" indents it); {op:"set_title", text}. The page is backed up first, and the edit is refused if the page changed since read_page. Does not delete whole pages. Pages in shared Class Notebook areas are visible to other people, so only edit them when the user asked for that page.'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID'}; revision=@{type='string';description='revision value returned by read_page'}; operations=@{type='array';items=@{type='object';properties=@{ op=@{type='string';enum=@('replace','insert','delete','move','set_title')}; line=@{type='integer'}; before=@{type='integer'}; after=@{type='integer'}; under=@{type='integer'}; text=@{type='string'}; bullet=@{type='boolean'}; object=@{type='string'} };required=@('op')}} }; required=@('page_id','revision','operations') } }
                     @{ name='list_backups'; description='List the page backups edit_page made, newest first. They are deleted after 14 days.'; inputSchema=@{ type='object'; properties=@{} } }
                     @{ name='restore_backup'; description='Restore a backup as a new page in the original section, titled with "(restored)". The current page is not touched.'; inputSchema=@{ type='object'; properties=@{ backup=@{type='string';description='Backup name from list_backups or edit_page'} }; required=@('backup') } }
                 )
