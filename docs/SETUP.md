@@ -37,7 +37,7 @@ Irreversible deletion tools are blocked. The setup only checks your profile; it 
 
 ## What OneNote access is enabled
 
-The OneNote server reads the notebooks your desktop app has synced. It can also create new pages with `create_page`; it does not edit or delete existing pages. Review the section, title, and content before approving that action. If you want read-only access, deny `create_page` in your agent's tool permissions.
+The OneNote server reads the notebooks your desktop app has synced. It can also create pages with `create_page` and change lines on existing pages with `edit_page`. `edit_page` replaces whole lines on an existing page (text, highlight, bold, underline). It takes the `revision` code from `read_page` and refuses to save if the page's text changed since then. Before saving, it copies the page's XML to `OneNoteBridgeBackups` in your user folder (text and formatting; images and attached files are not copied). It cannot add, remove, or move lines, change the title, or delete pages, and it refuses lines with links, italics, color, or strikethrough. Both writing tools refuse sections that are read-only, locked, or deleted. Shared Class Notebook areas that your account can write to, such as the Collaboration Space, are allowed, so changes there are visible to other people. Review the page and the change before approving either action. If you want read-only access, deny `create_page` and `edit_page` in your agent's tool permissions.
 
 ## Reinstall or update
 

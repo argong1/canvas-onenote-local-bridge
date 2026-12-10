@@ -1,6 +1,6 @@
 # Local OneNote MCP bridge for Windows desktop OneNote.
-# Uses the installed OneNote COM API. It can read notebooks and create new pages;
-# it never edits or deletes existing pages.
+# Uses the installed OneNote COM API. It can read notebooks, create new pages and change
+# individual lines on existing pages (after backing them up); it never deletes pages.
 $ErrorActionPreference = 'Stop'
 # MCP messages are UTF-8. The console defaults to an OEM code page, which would
 # corrupt dashes and accented letters in page text.
@@ -18,6 +18,9 @@ $script:HierarchyCacheSeconds = 30
 # page forces OneNote to load every section on its UI thread, which can freeze it.
 $script:MaxPagesScanned = 100
 $script:MaxPagesRendered = 50
+# Pages are copied here before edit_page changes them. Kept out of AppData, which some
+# packaged apps redirect to private storage that is removed with the app.
+$script:BackupFolder = Join-Path $env:USERPROFILE 'OneNoteBridgeBackups'
 
 # The COM connection is opened lazily within a request and released when the request
 # ends (see Close-OneNote in the main loop). Holding it for the life of the bridge kept
@@ -56,12 +59,14 @@ function Get-SectionLocation($Section) {
     $notebook = ''
     $deleted = $false
     $writable = $true
+    $shared = $false
     $node = $Section
     while ($null -ne $node -and $node.LocalName -in @('Section', 'SectionGroup', 'Notebook')) {
         $name = $node.GetAttribute('name')
         if ($node.LocalName -eq 'Notebook') { $notebook = $name } else { $names = @($name) + $names }
         # Class Notebook shared areas start with "_" (_Content Library, _Collaboration Space).
-        if ($name.StartsWith('_')) { $writable = $false }
+        # They are writable unless OneNote marks them read-only for this account.
+        if ($name.StartsWith('_')) { $shared = $true }
         foreach ($flag in 'isRecycleBin', 'isInRecycleBin', 'isDeletedPages') {
             if ($node.GetAttribute($flag) -eq 'true') { $deleted = $true }
         }
@@ -76,6 +81,7 @@ function Get-SectionLocation($Section) {
         path = (@($notebook) + $names | Where-Object { $_ }) -join ' / '
         deleted = $deleted
         writable = $writable -and -not $deleted
+        shared = $shared
     }
 }
 
@@ -139,6 +145,18 @@ function ConvertFrom-OneNoteInline([string]$Html) {
     return [System.Net.WebUtility]::HtmlDecode($text)
 }
 
+# Fingerprint of every text line on a page, used to refuse an edit based on an outdated
+# read. OneNote's lastModifiedTime does not reliably advance after a change. Runs are
+# joined per line because moving the cursor splits them without changing the text.
+function Get-PageRevision($Doc) {
+    $parts = foreach ($oe in $Doc.SelectNodes("//*[local-name()='OE'][*[local-name()='T']]")) {
+        $oe.GetAttribute('objectID') + '|' + (@($oe.SelectNodes("*[local-name()='T']") | ForEach-Object { $_.InnerText }) -join '')
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = $sha.ComputeHash($script:Utf8.GetBytes(@($parts) -join "`n")) } finally { $sha.Dispose() }
+    return [BitConverter]::ToString($hash).Replace('-', '').Substring(0, 16)
+}
+
 function Get-PageText([string]$PageId) {
     Connect-OneNote
     $xmlText = ''
@@ -185,7 +203,7 @@ function Get-PageText([string]$PageId) {
             }
         }
     }
-    return [pscustomobject]@{ id = $PageId; title = $title; text = $text; resources = $resources }
+    return [pscustomobject]@{ id = $PageId; title = $title; revision = Get-PageRevision $doc; text = $text; resources = $resources }
 }
 
 function Get-OfficePackageText([string]$Path) {
@@ -461,6 +479,7 @@ function Get-SectionRows {
             id = $section.GetAttribute('ID')
             path = $location.path
             writable = $location.writable
+            shared = $location.shared
         }
     }
     return ,$rows
@@ -503,7 +522,7 @@ function New-OneNotePage([string]$SectionId, [string]$Title, [string]$Content) {
     $sections = Get-SectionRows
     $section = @($sections | Where-Object { $_.id -eq $SectionId }) | Select-Object -First 1
     if ($null -eq $section) { throw 'Section not found. Use list_sections to get a section_id.' }
-    if (-not $section.writable) { throw "Refusing to write to a shared, read-only, locked or deleted section: $($section.path)" }
+    if (-not $section.writable) { throw "Refusing to write to a read-only, locked or deleted section: $($section.path)" }
     $pages = Get-OneNoteHierarchy
     $manager = New-Object System.Xml.XmlNamespaceManager($pages.NameTable)
     $manager.AddNamespace('one', $script:Namespace)
@@ -569,7 +588,92 @@ function New-OneNotePage([string]$SectionId, [string]$Title, [string]$Content) {
     }
     $script:HierarchyXml = $null
     try { $script:App.SyncHierarchy($pageId) } catch { }
-    return [pscustomobject]@{ page_id = $pageId; title = $Title; section = $section.path }
+    return [pscustomobject]@{ page_id = $pageId; title = $Title; section = $section.path; shared = $section.shared }
+}
+
+# Replaces whole body lines. $Edits holds objects with "find" (the line exactly as
+# read_page shows it) and "replace". Nothing is saved unless every edit is valid.
+function Edit-OneNotePage([string]$PageId, [string]$Revision, $Edits) {
+    if ([string]::IsNullOrWhiteSpace($Revision)) { throw 'revision is required. Take it from read_page.' }
+    $Edits = @($Edits | Where-Object { $null -ne $_ })
+    if ($Edits.Count -eq 0) { throw 'edits is required.' }
+
+    $script:HierarchyXml = $null
+    $hierarchy = Get-OneNoteHierarchy
+    $pageNode = $hierarchy.SelectNodes("//*[local-name()='Page']") | Where-Object { $_.GetAttribute('ID') -eq $PageId } | Select-Object -First 1
+    if ($null -eq $pageNode) { throw 'Page not found. Use search_pages to get a page_id.' }
+    $location = Get-SectionLocation $pageNode.ParentNode
+    if (-not $location.writable -or $pageNode.GetAttribute('isInRecycleBin') -eq 'true') {
+        throw "Refusing to edit a page in a read-only, locked or deleted section: $($location.path)"
+    }
+
+    Connect-OneNote
+    $xmlText = ''
+    $script:App.GetPageContent($PageId, [ref]$xmlText, 0)
+    [xml]$doc = $xmlText
+    $manager = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+    $manager.AddNamespace('one', $script:Namespace)
+    if ((Get-PageRevision $doc) -ne $Revision) { throw 'The page changed since it was read. Call read_page again; nothing was saved.' }
+
+    $lines = @(foreach ($oe in $doc.SelectNodes('//one:Outline//one:OE[one:T]', $manager)) {
+        $runs = @($oe.SelectNodes('one:T', $manager))
+        $markup = @($runs | ForEach-Object { ConvertFrom-OneNoteInline $_.InnerText }) -join ''
+        [pscustomobject]@{ oe = $oe; runs = $runs; markup = $markup.Trim() }
+    })
+    $planned = @()
+    foreach ($edit in $Edits) {
+        $find = ([string]$edit.find).Trim()
+        $replace = [string]$edit.replace
+        if ($find -eq '') { throw 'Each edit needs "find": the current line as read_page shows it.' }
+        if ([string]::IsNullOrWhiteSpace($replace) -or $replace -match '[\r\n]') {
+            throw 'Each "replace" must be one non-empty line. edit_page does not add or remove lines.'
+        }
+        $hits = @($lines | Where-Object { $_.markup -ceq $find })
+        if ($hits.Count -ne 1) { throw "'$find' matches $($hits.Count) lines; it must match exactly one. Nothing was saved." }
+        if (@($planned | Where-Object { [object]::ReferenceEquals($_.line, $hits[0]) }).Count -gt 0) { throw "Two edits target the same line: '$find'" }
+        $raw = @($hits[0].runs | ForEach-Object { $_.InnerText }) -join ''
+        if ($raw -match '(?i)<a\s|font-style:\s*italic|line-through|vertical-align|(?<![-\w])color:') {
+            throw "'$find' has a link or formatting that edit_page would lose (italic, color, strikethrough, super/subscript). Nothing was saved."
+        }
+        $planned += [pscustomobject]@{ line = $hits[0]; html = ConvertTo-OneNoteInline $replace }
+    }
+
+    [void](New-Item -ItemType Directory -Force -Path $script:BackupFolder)
+    $safeName = $doc.DocumentElement.GetAttribute('name') -replace '[^\w\- ]', '_'
+    if ($safeName.Length -gt 60) { $safeName = $safeName.Substring(0, 60) }
+    $backup = Join-Path $script:BackupFolder ('{0}-{1}.xml' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'), $safeName)
+    [IO.File]::WriteAllText($backup, $xmlText, $script:Utf8)
+
+    $changed = @()
+    foreach ($item in $planned) {
+        $run = $item.line.runs[0]
+        $run.RemoveAll()
+        [void]$run.AppendChild($doc.CreateCDataSection($item.html))
+        foreach ($extra in @($item.line.runs | Select-Object -Skip 1)) { [void]$item.line.oe.RemoveChild($extra) }
+        $changed += $item.line.oe.SelectSingleNode('ancestor::one:Outline', $manager)
+    }
+    # Send back only the outlines that changed, plus the style and tag definitions they use.
+    foreach ($node in @($doc.DocumentElement.ChildNodes)) {
+        if ($node.LocalName -in @('QuickStyleDef', 'TagDef')) { continue }
+        if (@($changed | Where-Object { [object]::ReferenceEquals($_, $node) }).Count -eq 0) {
+            [void]$doc.DocumentElement.RemoveChild($node)
+        }
+    }
+    # Look once more right before saving, in case something was typed meanwhile. OneNote is
+    # also given the modified time so it can reject the save itself if that has moved.
+    $latestText = ''
+    $script:App.GetPageContent($PageId, [ref]$latestText, 0)
+    [xml]$latest = $latestText
+    if ((Get-PageRevision $latest) -ne $Revision) { throw 'The page changed while the edit was being prepared. Call read_page again; nothing was saved.' }
+    $expected = [datetime]::Parse($latest.DocumentElement.GetAttribute('lastModifiedTime'), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+    try {
+        $script:App.UpdatePageContent($doc.OuterXml, $expected)
+    } catch {
+        throw "OneNote did not save the edit: $($_.Exception.Message) Call read_page again. Backup: $backup"
+    }
+    $script:HierarchyXml = $null
+    try { $script:App.SyncHierarchy($PageId) } catch { }
+    return [pscustomobject]@{ page_id = $PageId; lines_changed = $planned.Count; section = $location.path; shared = $location.shared; backup_path = $backup }
 }
 
 function Send-Result($Id, $Result, $IsError = $false) {
@@ -590,7 +694,7 @@ while ($null -ne ($line = $script:StdIn.ReadLine())) {
                 Send-Result $request.id @{
                     protocolVersion = '2024-11-05'
                     capabilities = @{ tools = @{} }
-                    serverInfo = @{ name = 'local-onenote'; version = '0.2.0' }
+                    serverInfo = @{ name = 'local-onenote'; version = '0.3.0' }
                 }
             }
             'notifications/initialized' { }
@@ -599,12 +703,13 @@ while ($null -ne ($line = $script:StdIn.ReadLine())) {
                 $toolList = @(
                     @{ name='list_notebooks'; description='List local OneNote notebooks available to the signed-in desktop account (read-only).'; inputSchema=@{ type='object'; properties=@{} } },
                     @{ name='search_pages'; description='Search local OneNote page titles by text (read-only). Deleted pages are left out.'; inputSchema=@{ type='object'; properties=@{ query=@{type='string';description='Text to find in page titles'} }; required=@('query') } },
-                    @{ name='read_page'; description='Read page text plus attachment names and availability from a local OneNote page (read-only). Highlight, bold and underline appear as ==text==, **text**, __text__.'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID returned by search_pages'} }; required=@('page_id') } },
+                    @{ name='read_page'; description='Read page text, a revision code (for edit_page), and attachment names and availability from a local OneNote page (read-only). Highlight, bold and underline appear as ==text==, **text**, __text__.'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID returned by search_pages'} }; required=@('page_id') } },
                     @{ name='read_attachment'; description='Read a cached DOCX, PPTX, TXT, or PDF attached to a local OneNote page (read-only).'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID returned by search_pages'}; attachment_name=@{type='string';description='Exact preferredName shown by read_page'} }; required=@('page_id','attachment_name') } }
                     @{ name='find_attachments'; description='Find files attached to local OneNote pages by filename, page title, section, or notebook. Returns page IDs and exact filenames for read_pdf/read_attachment. Opens at most 100 pages per call (location matches first, then most recently modified); pages_not_scanned and note report what was skipped.'; inputSchema=@{ type='object'; properties=@{ query=@{type='string';description='Text to match against attachment names and OneNote page locations'} }; required=@('query') } }
                     @{ name='read_pdf'; description='Read a PDF attached in OneNote. Give the exact attachment_name and optionally a page_query such as a class or page title; no page ID is needed. The result reports whether text was extracted; for scanned PDFs it also returns page_images (PNG files to open and read) and visual_read_path, a .pdf copy.'; inputSchema=@{ type='object'; properties=@{ attachment_name=@{type='string';description='Exact PDF filename, e.g. New Criticism.pdf'}; page_query=@{type='string';description='Optional text to narrow the OneNote page title, section, or notebook'} }; required=@('attachment_name') } }
-                    @{ name='list_sections'; description='List OneNote sections with their full path (notebook / section group / section), ID, and whether create_page may write there.'; inputSchema=@{ type='object'; properties=@{} } }
-                    @{ name='create_page'; description='Create a new page in a OneNote section. Never edits or deletes existing pages, and refuses shared Class Notebook areas, read-only sections, and duplicate titles. Content markup: "## Heading", "- bullet" with two spaces per nesting level, other lines are paragraphs; inline ==highlight==, **bold**, __underline__.'; inputSchema=@{ type='object'; properties=@{ section_id=@{type='string';description='Section ID returned by list_sections'}; title=@{type='string';description='Page title'}; content=@{type='string';description='Page body in the markup described above'} }; required=@('section_id','title','content') } }
+                    @{ name='list_sections'; description='List OneNote sections with their full path (notebook / section group / section), ID, whether create_page and edit_page may write there, and whether it is a shared Class Notebook area.'; inputSchema=@{ type='object'; properties=@{} } }
+                    @{ name='create_page'; description='Create a new page in a OneNote section. Refuses read-only, locked or deleted sections and duplicate titles. Pages in shared Class Notebook areas are visible to other people. Content markup: "## Heading", "- bullet" with two spaces per nesting level, other lines are paragraphs; inline ==highlight==, **bold**, __underline__.'; inputSchema=@{ type='object'; properties=@{ section_id=@{type='string';description='Section ID returned by list_sections'}; title=@{type='string';description='Page title'}; content=@{type='string';description='Page body in the markup described above'} }; required=@('section_id','title','content') } }
+                    @{ name='edit_page'; description='Replace whole lines on an existing page: text, ==highlight==, **bold**, __underline__. Does not add, remove or move lines, edit the title, or delete pages. The page is backed up first, and the edit is refused if the page changed since read_page. Pages in shared Class Notebook areas are visible to other people, so only edit them when the user asked for that page.'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID'}; revision=@{type='string';description='revision value returned by read_page'}; edits=@{type='array';description='Lines to replace';items=@{type='object';properties=@{ find=@{type='string';description='The current line exactly as read_page shows it, including markers'}; replace=@{type='string';description='The new line, using the same markers'} };required=@('find','replace')}} }; required=@('page_id','revision','edits') } }
                 )
                 Send-Result $request.id @{ tools = $toolList }
             }
@@ -637,6 +742,9 @@ while ($null -ne ($line = $script:StdIn.ReadLine())) {
                 } elseif ($name -eq 'create_page') {
                     $created = New-OneNotePage ([string]$argumentsObject.section_id) ([string]$argumentsObject.title) ([string]$argumentsObject.content)
                     $data = $created | ConvertTo-Json -Depth 10 -Compress
+                } elseif ($name -eq 'edit_page') {
+                    $edited = Edit-OneNotePage ([string]$argumentsObject.page_id) ([string]$argumentsObject.revision) $argumentsObject.edits
+                    $data = $edited | ConvertTo-Json -Depth 10 -Compress
                 } else {
                     throw "Unknown tool: $name"
                 }

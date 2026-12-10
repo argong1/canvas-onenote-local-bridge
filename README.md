@@ -1,6 +1,6 @@
 # Canvas and OneNote Local Bridge
 
-A pair of local MCP servers for Codex and Claude Code on Windows. Canvas provides student course, assignment, discussion, quiz, and submission tools. OneNote provides search and read access to locally synced notebooks and supported attachments, and can create new pages.
+A pair of local MCP servers for Codex and Claude Code on Windows. Canvas provides student course, assignment, discussion, quiz, and submission tools. OneNote provides search and read access to locally synced notebooks and supported attachments, and can create pages and edit lines on existing ones.
 
 The setup script connects both servers to whichever supported agent CLIs are installed. Each server starts on demand when the agent needs it; there is no server window to keep open.
 
@@ -68,7 +68,7 @@ If you ask an agent to do this, have it show you the preview and get your approv
 
 To keep OneNote responsive, `find_attachments` and `read_pdf` open at most 100 pages per call: pages whose title, section, or notebook match first, then the most recently modified. To reach an attachment on an older page, search by its page title, section, or notebook.
 
-The OneNote bridge uses the Windows desktop app's local COM API. It does not use OneNote web or Microsoft Graph. `create_page` is the only tool that writes: it adds a new page, which OneNote then syncs as usual. It refuses sections that are read-only, locked, deleted, or named with a leading `_` (shared Class Notebook areas), and titles already used in the section. It does not edit or delete existing pages.
+The OneNote bridge uses the Windows desktop app's local COM API. It does not use OneNote web or Microsoft Graph. `create_page` and `edit_page` are the only tools that write, and OneNote syncs their changes as usual. `create_page` adds a new page and refuses a title already used in the section. `edit_page` replaces whole lines on an existing page (text, highlight, bold, underline). It takes the `revision` code from `read_page` and refuses to save if the page's text changed since then. Before saving, it copies the page's XML to `OneNoteBridgeBackups` in your user folder (text and formatting; images and attached files are not copied). It cannot add, remove, or move lines, change the title, or delete pages, and it refuses lines with links, italics, color, or strikethrough. Both writing tools refuse sections that are read-only, locked, or deleted. Shared Class Notebook areas that your account can write to, such as the Collaboration Space, are allowed, so changes there are visible to other people.
 
 ## Troubleshooting
 
