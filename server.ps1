@@ -1,6 +1,6 @@
 # Local OneNote MCP bridge for Windows desktop OneNote.
-# Uses the installed OneNote COM API. It can read notebooks, create new pages and change
-# individual lines on existing pages (after backing them up); it never deletes pages.
+# Uses the installed OneNote COM API. It can read notebooks, create pages and change
+# anything on an existing page (after backing it up); it never deletes whole pages.
 $ErrorActionPreference = 'Stop'
 # MCP messages are UTF-8. The console defaults to an OEM code page, which would
 # corrupt dashes and accented letters in page text.
@@ -21,6 +21,7 @@ $script:MaxPagesRendered = 50
 # Pages are copied here before edit_page changes them. Kept out of AppData, which some
 # packaged apps redirect to private storage that is removed with the app.
 $script:BackupFolder = Join-Path $env:USERPROFILE 'OneNoteBridgeBackups'
+$script:BackupDays = 14
 
 # The COM connection is opened lazily within a request and released when the request
 # ends (see Close-OneNote in the main loop). Holding it for the life of the bridge kept
@@ -145,19 +146,45 @@ function ConvertFrom-OneNoteInline([string]$Html) {
     return [System.Net.WebUtility]::HtmlDecode($text)
 }
 
-# Fingerprint of every text line on a page, used to refuse an edit based on an outdated
-# read. OneNote's lastModifiedTime does not reliably advance after a change. Runs are
-# joined per line because moving the cursor splits them without changing the text.
+# Fingerprint of a page's lines (text, order, indentation, bullets) and loose objects,
+# used to refuse an edit based on an outdated read. OneNote's lastModifiedTime does not
+# reliably advance after a change. Runs are joined per line because moving the cursor
+# splits them without changing the text.
 function Get-PageRevision($Doc) {
-    $parts = foreach ($oe in $Doc.SelectNodes("//*[local-name()='OE'][*[local-name()='T']]")) {
-        $oe.GetAttribute('objectID') + '|' + (@($oe.SelectNodes("*[local-name()='T']") | ForEach-Object { $_.InnerText }) -join '')
-    }
+    $parts = @(foreach ($oe in $Doc.SelectNodes("//*[local-name()='OE']")) {
+        $depth = $oe.SelectNodes("ancestor::*[local-name()='OE']").Count
+        $bullet = $null -ne $oe.SelectSingleNode("*[local-name()='List']")
+        $oe.GetAttribute('objectID') + "|$depth|$bullet|" + (@($oe.SelectNodes("*[local-name()='T']") | ForEach-Object { $_.InnerText }) -join '')
+    })
+    $parts += @($Doc.DocumentElement.ChildNodes | Where-Object { $_.GetAttribute('objectID') } | ForEach-Object { $_.GetAttribute('objectID') })
     $sha = [Security.Cryptography.SHA256]::Create()
-    try { $hash = $sha.ComputeHash($script:Utf8.GetBytes(@($parts) -join "`n")) } finally { $sha.Dispose() }
+    try { $hash = $sha.ComputeHash($script:Utf8.GetBytes($parts -join "`n")) } finally { $sha.Dispose() }
     return [BitConverter]::ToString($hash).Replace('-', '').Substring(0, 16)
 }
 
-function Get-PageText([string]$PageId) {
+# Every line in the page's text boxes, numbered the way edit_page expects.
+function Get-PageLines($Doc) {
+    $number = 0
+    $rows = @(foreach ($oe in $Doc.SelectNodes("/*/*[local-name()='Outline']//*[local-name()='OE']")) {
+        $number++
+        $runs = @($oe.SelectNodes("*[local-name()='T']"))
+        if ($runs.Count -gt 0) {
+            $value = @($runs | ForEach-Object { ConvertFrom-OneNoteInline $_.InnerText }) -join ''
+        } else {
+            $kind = @($oe.ChildNodes | Where-Object { $_.LocalName -in @('Image', 'Table', 'InsertedFile', 'MediaFile', 'InkDrawing', 'InkWord') }) | Select-Object -First 1
+            $value = if ($null -ne $kind) { "[$($kind.LocalName)]" } else { '' }
+        }
+        [pscustomobject]@{
+            n = $number
+            level = $oe.SelectNodes("ancestor::*[local-name()='OE']").Count
+            bullet = $null -ne $oe.SelectSingleNode("*[local-name()='List']")
+            text = $value
+        }
+    })
+    return ,$rows
+}
+
+function Get-PageText([string]$PageId, [switch]$WithLines) {
     Connect-OneNote
     $xmlText = ''
     $script:App.GetPageContent($PageId, [ref]$xmlText, 0)
@@ -203,7 +230,15 @@ function Get-PageText([string]$PageId) {
             }
         }
     }
-    return [pscustomobject]@{ id = $PageId; title = $title; revision = Get-PageRevision $doc; text = $text; resources = $resources }
+    $result = [ordered]@{ id = $PageId; title = $title; revision = Get-PageRevision $doc; text = $text; resources = $resources }
+    if ($WithLines) {
+        $result.lines = Get-PageLines $doc
+        # Images, ink and files placed on the page outside any text box.
+        $result.objects = @($doc.DocumentElement.ChildNodes |
+            Where-Object { $_.LocalName -in @('Image', 'InkDrawing', 'InsertedFile', 'MediaFile') } |
+            ForEach-Object { [pscustomobject]@{ object = $_.GetAttribute('objectID'); type = $_.LocalName } })
+    }
+    return [pscustomobject]$result
 }
 
 function Get-OfficePackageText([string]$Path) {
@@ -515,6 +550,37 @@ function Add-OneNoteLine($Container, [string]$Html, [bool]$Bullet) {
 
 # Content markup: "## Heading", "- bullet" (two spaces per nesting level), other lines
 # are plain paragraphs. Inline: ==highlight==, **bold**, __underline__.
+function Add-OneNoteContent($Body, [string]$Content) {
+    $lastAtLevel = @{}
+    $deepest = -1
+    $written = 0
+    foreach ($line in ($Content -split "`r?`n")) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($line -match '^##\s+(.*)$') {
+            if ($written -gt 0) { [void](Add-OneNoteLine $Body '' $false) }
+            [void](Add-OneNoteLine $Body (ConvertTo-OneNoteInline "**$($Matches[1])**") $false)
+            $lastAtLevel = @{}
+            $deepest = -1
+        } elseif ($line -match '^( *)- (.*)$') {
+            $level = [Math]::Min([int][Math]::Floor($Matches[1].Length / 2), $deepest + 1)
+            $text = $Matches[2]
+            $container = $Body
+            if ($level -gt 0) {
+                $parent = $lastAtLevel[$level - 1]
+                $container = $parent.SelectSingleNode("*[local-name()='OEChildren']")
+                if ($null -eq $container) { $container = Add-OneNoteElement $parent 'OEChildren' }
+            }
+            $lastAtLevel[$level] = Add-OneNoteLine $container (ConvertTo-OneNoteInline $text) $true
+            $deepest = $level
+        } else {
+            [void](Add-OneNoteLine $Body (ConvertTo-OneNoteInline $line) $false)
+            $lastAtLevel = @{}
+            $deepest = -1
+        }
+        $written++
+    }
+}
+
 function New-OneNotePage([string]$SectionId, [string]$Title, [string]$Content) {
     if ([string]::IsNullOrWhiteSpace($Title)) { throw 'title is required.' }
     if ([string]::IsNullOrWhiteSpace($Content)) { throw 'content is required.' }
@@ -552,34 +618,7 @@ function New-OneNotePage([string]$SectionId, [string]$Title, [string]$Content) {
         $size.SetAttribute('isSetByUser', 'true')
         $body = Add-OneNoteElement $outline 'OEChildren'
 
-        $lastAtLevel = @{}
-        $deepest = -1
-        $written = 0
-        foreach ($line in ($Content -split "`r?`n")) {
-            if ([string]::IsNullOrWhiteSpace($line)) { continue }
-            if ($line -match '^##\s+(.*)$') {
-                if ($written -gt 0) { [void](Add-OneNoteLine $body '' $false) }
-                [void](Add-OneNoteLine $body (ConvertTo-OneNoteInline "**$($Matches[1])**") $false)
-                $lastAtLevel = @{}
-                $deepest = -1
-            } elseif ($line -match '^( *)- (.*)$') {
-                $level = [Math]::Min([int][Math]::Floor($Matches[1].Length / 2), $deepest + 1)
-                $text = $Matches[2]
-                $container = $body
-                if ($level -gt 0) {
-                    $parent = $lastAtLevel[$level - 1]
-                    $container = $parent.SelectSingleNode("*[local-name()='OEChildren']")
-                    if ($null -eq $container) { $container = Add-OneNoteElement $parent 'OEChildren' }
-                }
-                $lastAtLevel[$level] = Add-OneNoteLine $container (ConvertTo-OneNoteInline $text) $true
-                $deepest = $level
-            } else {
-                [void](Add-OneNoteLine $body (ConvertTo-OneNoteInline $line) $false)
-                $lastAtLevel = @{}
-                $deepest = -1
-            }
-            $written++
-        }
+        Add-OneNoteContent $body $Content
         $script:App.UpdatePageContent($doc.OuterXml)
     } catch {
         # Remove only the blank page created above (it goes to the notebook recycle bin).
@@ -591,12 +630,184 @@ function New-OneNotePage([string]$SectionId, [string]$Title, [string]$Content) {
     return [pscustomobject]@{ page_id = $pageId; title = $Title; section = $section.path; shared = $section.shared }
 }
 
-# Replaces whole body lines. $Edits holds objects with "find" (the line exactly as
-# read_page shows it) and "replace". Nothing is saved unless every edit is valid.
-function Edit-OneNotePage([string]$PageId, [string]$Revision, $Edits) {
+# ---- Backups ----------------------------------------------------------------------
+
+# Deletes the bridge's own backups once they are older than $script:BackupDays. Only
+# names that start with a backup timestamp are touched.
+function Remove-OldBackups {
+    if (-not (Test-Path -LiteralPath $script:BackupFolder)) { return }
+    $cutoff = (Get-Date).AddDays(-$script:BackupDays)
+    foreach ($item in @(Get-ChildItem -LiteralPath $script:BackupFolder -Force)) {
+        if ($item.Name -notmatch '^(\d{8}-\d{6})-\d{3}-') { continue }
+        try {
+            $taken = [datetime]::ParseExact($Matches[1], 'yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture)
+            if ($taken -lt $cutoff) { Remove-Item -LiteralPath $item.FullName -Recurse -Force }
+        } catch { }
+    }
+}
+
+# Saves the page XML (with images and ink) and copies of its attached files. Returns the
+# folder and the IDs of anything that could not be saved, which must not be deleted.
+function Save-PageBackup([string]$PageId, [string]$SectionId, [string]$Revision) {
+    $xmlText = ''
+    $script:App.GetPageContent($PageId, [ref]$xmlText, 1)
+    [xml]$full = $xmlText
+    if ((Get-PageRevision $full) -ne $Revision) { throw 'The page changed since it was read. Call read_page again; nothing was saved.' }
+    $title = $full.DocumentElement.GetAttribute('name')
+    $safeName = $title -replace '[^\w\- ]', '_'
+    if ($safeName.Length -gt 50) { $safeName = $safeName.Substring(0, 50) }
+    $name = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'), $safeName.Trim()
+    $folder = Join-Path $script:BackupFolder $name
+    [void](New-Item -ItemType Directory -Force -Path $folder)
+    [IO.File]::WriteAllText((Join-Path $folder 'page.xml'), $xmlText, $script:Utf8)
+
+    $unsaved = @()
+    $files = @()
+    $index = 0
+    foreach ($node in @($full.SelectNodes("//*[local-name()='InsertedFile' or local-name()='MediaFile']"))) {
+        $cache = $node.GetAttribute('pathCache')
+        if ($cache -and (Test-Path -LiteralPath $cache -PathType Leaf)) {
+            $fileName = $node.GetAttribute('preferredName') -replace '[\\/:*?"<>|]', '_'
+            if (-not $fileName) { $fileName = 'attachment.bin' }
+            $relative = "files\$index\$fileName"
+            [void](New-Item -ItemType Directory -Force -Path (Join-Path $folder "files\$index"))
+            Copy-Item -LiteralPath $cache -Destination (Join-Path $folder $relative)
+            $files += @{ index = $index; file = $relative }
+        } else {
+            $unsaved += $node.SelectSingleNode('ancestor-or-self::*[@objectID][1]').GetAttribute('objectID')
+        }
+        $index++
+    }
+    foreach ($node in @($full.SelectNodes("//*[local-name()='Image' or local-name()='InkDrawing' or local-name()='InkWord']"))) {
+        if ($null -eq $node.SelectSingleNode("*[local-name()='Data']")) {
+            $unsaved += $node.SelectSingleNode('ancestor-or-self::*[@objectID][1]').GetAttribute('objectID')
+        }
+    }
+    $meta = @{ page_id = $PageId; section_id = $SectionId; title = $title; files = @($files) }
+    [IO.File]::WriteAllText((Join-Path $folder 'meta.json'), (ConvertTo-Json -InputObject $meta -Depth 5), $script:Utf8)
+    return [pscustomobject]@{ name = $name; path = $folder; unsaved = @($unsaved) }
+}
+
+function Get-BackupRows {
+    $rows = @()
+    if (Test-Path -LiteralPath $script:BackupFolder) {
+        foreach ($folder in @(Get-ChildItem -LiteralPath $script:BackupFolder -Directory | Sort-Object Name -Descending)) {
+            $metaPath = Join-Path $folder.FullName 'meta.json'
+            if (-not (Test-Path -LiteralPath $metaPath)) { continue }
+            $meta = [IO.File]::ReadAllText($metaPath) | ConvertFrom-Json
+            $rows += [pscustomobject]@{ backup = $folder.Name; title = $meta.title; page_id = $meta.page_id }
+        }
+    }
+    return ,$rows
+}
+
+# Puts a backup into a new page next to the original, so restoring overwrites nothing.
+function Restore-PageBackup([string]$Name) {
+    if ($Name -notmatch '^\d{8}-\d{6}-\d{3}-[\w\- ]*$') { throw 'Not a backup name. Use list_backups.' }
+    $folder = Join-Path $script:BackupFolder $Name
+    $metaPath = Join-Path $folder 'meta.json'
+    if (-not (Test-Path -LiteralPath $metaPath)) { throw 'Backup not found. Use list_backups.' }
+    $meta = [IO.File]::ReadAllText($metaPath) | ConvertFrom-Json
+    $script:HierarchyXml = $null
+    $sections = Get-SectionRows
+    $section = @($sections | Where-Object { $_.id -eq $meta.section_id }) | Select-Object -First 1
+    if ($null -eq $section -or -not $section.writable) { throw 'The section this page came from is missing or read-only.' }
+
+    [xml]$doc = [IO.File]::ReadAllText((Join-Path $folder 'page.xml'))
+    $fileNodes = @($doc.SelectNodes("//*[local-name()='InsertedFile' or local-name()='MediaFile']"))
+    foreach ($entry in @($meta.files)) {
+        if ($null -eq $entry) { continue }
+        $node = $fileNodes[[int]$entry.index]
+        $node.RemoveAttribute('pathCache')
+        $node.SetAttribute('pathSource', (Join-Path $folder $entry.file))
+    }
+    foreach ($node in @($doc.SelectNodes("//*[local-name()='CallbackID']"))) { [void]$node.ParentNode.RemoveChild($node) }
+    foreach ($node in @($doc.SelectNodes('//*'))) {
+        foreach ($attribute in 'objectID', 'lastModifiedTime', 'creationTime', 'selected', 'isCurrentlyViewed', 'author', 'authorInitials', 'authorResolutionID', 'lastModifiedBy', 'lastModifiedByInitials', 'lastModifiedByResolutionID') {
+            $node.RemoveAttribute($attribute)
+        }
+    }
+    $titleRun = @($doc.SelectNodes("/*/*[local-name()='Title']//*[local-name()='T']")) | Select-Object -Last 1
+    if ($null -ne $titleRun) {
+        $html = $titleRun.InnerText + ' (restored)'
+        $titleRun.RemoveAll()
+        [void]$titleRun.AppendChild($doc.CreateCDataSection($html))
+    }
+    $doc.DocumentElement.RemoveAttribute('name')
+
+    Connect-OneNote
+    $pageId = ''
+    $script:App.CreateNewPage($meta.section_id, [ref]$pageId, 0)
+    try {
+        $doc.DocumentElement.SetAttribute('ID', $pageId)
+        $script:App.UpdatePageContent($doc.OuterXml)
+    } catch {
+        # Remove only the blank page created above.
+        try { $script:App.DeleteHierarchy($pageId) } catch { }
+        throw
+    }
+    $script:HierarchyXml = $null
+    try { $script:App.SyncHierarchy($pageId) } catch { }
+    return [pscustomobject]@{ page_id = $pageId; section = $section.path; restored_from = $Name }
+}
+
+# ---- Editing ----------------------------------------------------------------------
+
+function Set-RunHtml($Element, [string]$Html) {
+    $runs = @($Element.SelectNodes("*[local-name()='T']"))
+    $runs[0].RemoveAll()
+    [void]$runs[0].AppendChild($Element.OwnerDocument.CreateCDataSection($Html))
+    foreach ($extra in @($runs | Select-Object -Skip 1)) { [void]$Element.RemoveChild($extra) }
+}
+
+function Set-LineBullet($Line, [bool]$Bullet) {
+    $list = $Line.SelectSingleNode("*[local-name()='List']")
+    if ($null -ne $list) { [void]$Line.RemoveChild($list) }
+    if (-not $Bullet) {
+        # OneNote keeps the bullet on a line it already knows, so write it as a new line.
+        $Line.RemoveAttribute('objectID')
+        return
+    }
+    $list = $Line.OwnerDocument.CreateElement('one', 'List', $script:Namespace)
+    $mark = Add-OneNoteElement $list 'Bullet'
+    $mark.SetAttribute('bullet', '2')
+    # The schema puts List after tags and metadata but before the line's content.
+    $content = @($Line.ChildNodes | Where-Object { $_.LocalName -notin @('MediaIndex', 'Tag', 'OutlookTask', 'Meta') }) | Select-Object -First 1
+    [void]$Line.InsertBefore($list, $content)
+}
+
+# Takes a line (with everything indented under it) out of the page.
+function Remove-LineElement($Line) {
+    $parent = $Line.ParentNode
+    [void]$parent.RemoveChild($Line)
+    if ($null -eq $parent.SelectSingleNode("*[local-name()='OE']")) {
+        $owner = $parent.ParentNode
+        if ($owner.LocalName -eq 'OE') { [void]$owner.RemoveChild($parent) }
+        elseif ($owner.LocalName -eq 'Cell') { [void](Add-OneNoteLine $parent '' $false) }
+    }
+}
+
+# Places lines before, after or indented under another line, keeping their order.
+function Add-LinesAt($Lines, [string]$Where, $Anchor) {
+    if ($Where -eq 'under') {
+        $container = $Anchor.SelectSingleNode("*[local-name()='OEChildren']")
+        if ($null -eq $container) { $container = Add-OneNoteElement $Anchor 'OEChildren' }
+        foreach ($line in $Lines) { [void]$container.AppendChild($line) }
+    } elseif ($Where -eq 'before') {
+        foreach ($line in $Lines) { [void]$Anchor.ParentNode.InsertBefore($line, $Anchor) }
+    } else {
+        $previous = $Anchor
+        foreach ($line in $Lines) { [void]$previous.ParentNode.InsertAfter($line, $previous); $previous = $line }
+    }
+}
+
+# Applies a list of operations to one page. Line numbers are the ones read_page returned;
+# they keep pointing at the same lines while the operations run. Nothing is saved unless
+# every operation is valid and the page has been backed up.
+function Edit-OneNotePage([string]$PageId, [string]$Revision, $Operations) {
     if ([string]::IsNullOrWhiteSpace($Revision)) { throw 'revision is required. Take it from read_page.' }
-    $Edits = @($Edits | Where-Object { $null -ne $_ })
-    if ($Edits.Count -eq 0) { throw 'edits is required.' }
+    $Operations = @($Operations | Where-Object { $null -ne $_ })
+    if ($Operations.Count -eq 0) { throw 'operations is required.' }
 
     $script:HierarchyXml = $null
     $hierarchy = Get-OneNoteHierarchy
@@ -606,6 +817,7 @@ function Edit-OneNotePage([string]$PageId, [string]$Revision, $Edits) {
     if (-not $location.writable -or $pageNode.GetAttribute('isInRecycleBin') -eq 'true') {
         throw "Refusing to edit a page in a read-only, locked or deleted section: $($location.path)"
     }
+    $sectionId = $pageNode.ParentNode.GetAttribute('ID')
 
     Connect-OneNote
     $xmlText = ''
@@ -615,47 +827,139 @@ function Edit-OneNotePage([string]$PageId, [string]$Revision, $Edits) {
     $manager.AddNamespace('one', $script:Namespace)
     if ((Get-PageRevision $doc) -ne $Revision) { throw 'The page changed since it was read. Call read_page again; nothing was saved.' }
 
-    $lines = @(foreach ($oe in $doc.SelectNodes('//one:Outline//one:OE[one:T]', $manager)) {
-        $runs = @($oe.SelectNodes('one:T', $manager))
-        $markup = @($runs | ForEach-Object { ConvertFrom-OneNoteInline $_.InnerText }) -join ''
-        [pscustomobject]@{ oe = $oe; runs = $runs; markup = $markup.Trim() }
-    })
-    $planned = @()
-    foreach ($edit in $Edits) {
-        $find = ([string]$edit.find).Trim()
-        $replace = [string]$edit.replace
-        if ($find -eq '') { throw 'Each edit needs "find": the current line as read_page shows it.' }
-        if ([string]::IsNullOrWhiteSpace($replace) -or $replace -match '[\r\n]') {
-            throw 'Each "replace" must be one non-empty line. edit_page does not add or remove lines.'
-        }
-        $hits = @($lines | Where-Object { $_.markup -ceq $find })
-        if ($hits.Count -ne 1) { throw "'$find' matches $($hits.Count) lines; it must match exactly one. Nothing was saved." }
-        if (@($planned | Where-Object { [object]::ReferenceEquals($_.line, $hits[0]) }).Count -gt 0) { throw "Two edits target the same line: '$find'" }
-        $raw = @($hits[0].runs | ForEach-Object { $_.InnerText }) -join ''
-        if ($raw -match '(?i)<a\s|font-style:\s*italic|line-through|vertical-align|(?<![-\w])color:') {
-            throw "'$find' has a link or formatting that edit_page would lose (italic, color, strikethrough, super/subscript). Nothing was saved."
-        }
-        $planned += [pscustomobject]@{ line = $hits[0]; html = ConvertTo-OneNoteInline $replace }
+    $lines = @($doc.SelectNodes('/one:Page/one:Outline//one:OE', $manager))
+    $outlines = @($doc.SelectNodes('/one:Page/one:Outline', $manager))
+    $changed = @{}
+    $removedIds = @()
+    $dropObjects = @()
+    $warnings = @()
+    $titleChanged = $false
+
+    function Get-Line($Number) {
+        $index = [int]$Number
+        if ($index -lt 1 -or $index -gt $lines.Count) { throw "There is no line $Number. Lines run from 1 to $($lines.Count)." }
+        $line = $lines[$index - 1]
+        if ($null -eq $line.SelectSingleNode('ancestor::one:Outline', $manager)) { throw "Line $Number was already deleted by an earlier operation." }
+        return $line
+    }
+    function Get-Anchor($Operation) {
+        $given = @('before', 'after', 'under' | Where-Object { $null -ne $Operation.$_ })
+        if ($given.Count -gt 1) { throw 'Use only one of before, after or under.' }
+        if ($given.Count -eq 0) { return $null }
+        return [pscustomobject]@{ where = $given[0]; line = Get-Line $Operation.($given[0]) }
+    }
+    function Set-Changed($Element) {
+        $outline = $Element.SelectSingleNode('ancestor-or-self::one:Outline', $manager)
+        $changed[$outline.GetAttribute('objectID')] = $outline
     }
 
-    [void](New-Item -ItemType Directory -Force -Path $script:BackupFolder)
-    $safeName = $doc.DocumentElement.GetAttribute('name') -replace '[^\w\- ]', '_'
-    if ($safeName.Length -gt 60) { $safeName = $safeName.Substring(0, 60) }
-    $backup = Join-Path $script:BackupFolder ('{0}-{1}.xml' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'), $safeName)
-    [IO.File]::WriteAllText($backup, $xmlText, $script:Utf8)
-
-    $changed = @()
-    foreach ($item in $planned) {
-        $run = $item.line.runs[0]
-        $run.RemoveAll()
-        [void]$run.AppendChild($doc.CreateCDataSection($item.html))
-        foreach ($extra in @($item.line.runs | Select-Object -Skip 1)) { [void]$item.line.oe.RemoveChild($extra) }
-        $changed += $item.line.oe.SelectSingleNode('ancestor::one:Outline', $manager)
+    foreach ($operation in $Operations) {
+        switch ([string]$operation.op) {
+            'replace' {
+                $line = Get-Line $operation.line
+                if ($null -eq $operation.text -and $null -eq $operation.bullet) { throw 'replace needs text or bullet.' }
+                if ($null -ne $operation.text) {
+                    if ([string]$operation.text -match '[\r\n]') { throw 'replace text must be a single line. Use insert to add lines.' }
+                    $runs = @($line.SelectNodes('one:T', $manager))
+                    if ($runs.Count -eq 0) { throw "Line $($operation.line) is not text (image, table or file)." }
+                    $raw = @($runs | ForEach-Object { $_.InnerText }) -join ''
+                    if ($raw -match '(?i)<a\s|font-style:\s*italic|line-through|vertical-align|(?<![-\w])color:') {
+                        $warnings += "Line $($operation.line) lost a link, italic, color or strikethrough; the backup has the original."
+                    }
+                    Set-RunHtml $line (ConvertTo-OneNoteInline ([string]$operation.text))
+                }
+                if ($null -ne $operation.bullet) { Set-LineBullet $line ([bool]$operation.bullet) }
+                Set-Changed $line
+            }
+            'delete' {
+                if ($operation.object) {
+                    $object = @($doc.DocumentElement.ChildNodes | Where-Object { $_.LocalName -ne 'Outline' -and $_.GetAttribute('objectID') -eq [string]$operation.object }) | Select-Object -First 1
+                    if ($null -eq $object) { throw "No such object on this page: $($operation.object)" }
+                    $removedIds += [string]$operation.object
+                    $dropObjects += [string]$operation.object
+                } else {
+                    $line = Get-Line $operation.line
+                    Set-Changed $line
+                    $removedIds += @($line.SelectNodes('descendant-or-self::*[@objectID]') | ForEach-Object { $_.GetAttribute('objectID') })
+                    Remove-LineElement $line
+                }
+            }
+            'move' {
+                $line = Get-Line $operation.line
+                $anchor = Get-Anchor $operation
+                if ($null -eq $anchor) { throw 'move needs before, after or under.' }
+                $step = $anchor.line
+                while ($null -ne $step) {
+                    if ([object]::ReferenceEquals($step, $line)) { throw 'A line cannot be moved next to or under itself or its own sub-lines.' }
+                    $step = $step.ParentNode
+                }
+                $from = $line.SelectSingleNode('ancestor::one:Outline', $manager)
+                $to = $anchor.line.SelectSingleNode('ancestor::one:Outline', $manager)
+                Set-Changed $line
+                Set-Changed $anchor.line
+                Remove-LineElement $line
+                # Moving between text boxes: OneNote assigns new IDs in the destination.
+                if (-not [object]::ReferenceEquals($from, $to)) {
+                    foreach ($node in @($line.SelectNodes('descendant-or-self::*[@objectID]'))) { $node.RemoveAttribute('objectID') }
+                }
+                Add-LinesAt @($line) $anchor.where $anchor.line
+            }
+            'insert' {
+                if ($null -eq $operation.text) { throw 'insert needs text.' }
+                $anchor = Get-Anchor $operation
+                $holder = $doc.CreateElement('one', 'OEChildren', $script:Namespace)
+                Add-OneNoteContent $holder ([string]$operation.text)
+                if (-not $holder.HasChildNodes) { [void](Add-OneNoteLine $holder '' $false) }
+                $new = @($holder.ChildNodes)
+                if ($null -ne $anchor) {
+                    foreach ($item in $new) {
+                        foreach ($attribute in 'quickStyleIndex', 'style') {
+                            if ($anchor.line.HasAttribute($attribute)) { $item.SetAttribute($attribute, $anchor.line.GetAttribute($attribute)) }
+                        }
+                    }
+                    Add-LinesAt $new $anchor.where $anchor.line
+                    Set-Changed $anchor.line
+                } else {
+                    # No position given: add to the end of the last text box.
+                    $outline = @($doc.SelectNodes('/one:Page/one:Outline', $manager)) | Select-Object -Last 1
+                    if ($null -eq $outline) {
+                        $outline = Add-OneNoteElement $doc.DocumentElement 'Outline'
+                        [void](Add-OneNoteElement $outline 'OEChildren')
+                    }
+                    $container = $outline.SelectSingleNode('one:OEChildren', $manager)
+                    foreach ($item in $new) { [void]$container.AppendChild($item) }
+                    $changed[$outline.GetAttribute('objectID')] = $outline
+                }
+            }
+            'set_title' {
+                if ([string]::IsNullOrWhiteSpace([string]$operation.text) -or [string]$operation.text -match '[\r\n]') { throw 'set_title needs one line of text.' }
+                $titleLine = $doc.SelectSingleNode('/one:Page/one:Title/one:OE', $manager)
+                if ($null -eq $titleLine) { throw 'This page has no title box.' }
+                Set-RunHtml $titleLine (ConvertTo-OneNoteInline ([string]$operation.text))
+                $titleChanged = $true
+            }
+            default { throw "Unknown op '$($operation.op)'. Use replace, insert, delete, move or set_title." }
+        }
     }
-    # Send back only the outlines that changed, plus the style and tag definitions they use.
+
+    $backup = Save-PageBackup $PageId $sectionId $Revision
+    $lost = @($removedIds | Where-Object { $backup.unsaved -contains $_ })
+    if ($lost.Count -gt 0) { throw "Nothing was changed: an image or file being deleted could not be backed up (it may not be synced yet)." }
+
+    # A text box with no lines left is removed as a whole.
+    foreach ($outline in $outlines) {
+        if ($null -eq $outline.SelectSingleNode('one:OEChildren/one:OE', $manager)) {
+            $outlineId = $outline.GetAttribute('objectID')
+            $dropObjects += $outlineId
+            $changed.Remove($outlineId)
+        }
+    }
+    # Send back only what changed, plus the style and tag definitions it uses.
+    $keep = @($changed.Values)
+    if ($titleChanged) { $keep += $doc.SelectSingleNode('/one:Page/one:Title', $manager) }
     foreach ($node in @($doc.DocumentElement.ChildNodes)) {
         if ($node.LocalName -in @('QuickStyleDef', 'TagDef')) { continue }
-        if (@($changed | Where-Object { [object]::ReferenceEquals($_, $node) }).Count -eq 0) {
+        if (@($keep | Where-Object { [object]::ReferenceEquals($_, $node) }).Count -eq 0) {
             [void]$doc.DocumentElement.RemoveChild($node)
         }
     }
@@ -667,13 +971,15 @@ function Edit-OneNotePage([string]$PageId, [string]$Revision, $Edits) {
     if ((Get-PageRevision $latest) -ne $Revision) { throw 'The page changed while the edit was being prepared. Call read_page again; nothing was saved.' }
     $expected = [datetime]::Parse($latest.DocumentElement.GetAttribute('lastModifiedTime'), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
     try {
-        $script:App.UpdatePageContent($doc.OuterXml, $expected)
+        if ($keep.Count -gt 0) { $script:App.UpdatePageContent($doc.OuterXml, $expected) }
+        foreach ($objectId in $dropObjects) { $script:App.DeletePageContent($PageId, $objectId) }
     } catch {
-        throw "OneNote did not save the edit: $($_.Exception.Message) Call read_page again. Backup: $backup"
+        throw "OneNote did not finish the edit: $($_.Exception.Message) Call read_page to check the page. Backup: $($backup.name)"
     }
     $script:HierarchyXml = $null
     try { $script:App.SyncHierarchy($PageId) } catch { }
-    return [pscustomobject]@{ page_id = $PageId; lines_changed = $planned.Count; section = $location.path; shared = $location.shared; backup_path = $backup }
+    try { Remove-OldBackups } catch { }
+    return [pscustomobject]@{ page_id = $PageId; operations_applied = $Operations.Count; section = $location.path; shared = $location.shared; backup = $backup.name; backup_path = $backup.path; warnings = @($warnings) }
 }
 
 function Send-Result($Id, $Result, $IsError = $false) {
@@ -682,6 +988,9 @@ function Send-Result($Id, $Result, $IsError = $false) {
     $script:StdOut.WriteLine(($payload | ConvertTo-Json -Depth 30 -Compress))
     $script:StdOut.Flush()
 }
+
+# Old backups are cleared each time the bridge starts, and again after each edit.
+try { Remove-OldBackups } catch { }
 
 while ($null -ne ($line = $script:StdIn.ReadLine())) {
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -694,7 +1003,7 @@ while ($null -ne ($line = $script:StdIn.ReadLine())) {
                 Send-Result $request.id @{
                     protocolVersion = '2024-11-05'
                     capabilities = @{ tools = @{} }
-                    serverInfo = @{ name = 'local-onenote'; version = '0.3.0' }
+                    serverInfo = @{ name = 'local-onenote'; version = '0.4.0' }
                 }
             }
             'notifications/initialized' { }
@@ -703,13 +1012,15 @@ while ($null -ne ($line = $script:StdIn.ReadLine())) {
                 $toolList = @(
                     @{ name='list_notebooks'; description='List local OneNote notebooks available to the signed-in desktop account (read-only).'; inputSchema=@{ type='object'; properties=@{} } },
                     @{ name='search_pages'; description='Search local OneNote page titles by text (read-only). Deleted pages are left out.'; inputSchema=@{ type='object'; properties=@{ query=@{type='string';description='Text to find in page titles'} }; required=@('query') } },
-                    @{ name='read_page'; description='Read page text, a revision code (for edit_page), and attachment names and availability from a local OneNote page (read-only). Highlight, bold and underline appear as ==text==, **text**, __text__.'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID returned by search_pages'} }; required=@('page_id') } },
+                    @{ name='read_page'; description='Read page text, a revision code and numbered lines with indent level (both for edit_page), and attachment names and availability from a local OneNote page (read-only). Highlight, bold and underline appear as ==text==, **text**, __text__.'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID returned by search_pages'} }; required=@('page_id') } },
                     @{ name='read_attachment'; description='Read a cached DOCX, PPTX, TXT, or PDF attached to a local OneNote page (read-only).'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID returned by search_pages'}; attachment_name=@{type='string';description='Exact preferredName shown by read_page'} }; required=@('page_id','attachment_name') } }
                     @{ name='find_attachments'; description='Find files attached to local OneNote pages by filename, page title, section, or notebook. Returns page IDs and exact filenames for read_pdf/read_attachment. Opens at most 100 pages per call (location matches first, then most recently modified); pages_not_scanned and note report what was skipped.'; inputSchema=@{ type='object'; properties=@{ query=@{type='string';description='Text to match against attachment names and OneNote page locations'} }; required=@('query') } }
                     @{ name='read_pdf'; description='Read a PDF attached in OneNote. Give the exact attachment_name and optionally a page_query such as a class or page title; no page ID is needed. The result reports whether text was extracted; for scanned PDFs it also returns page_images (PNG files to open and read) and visual_read_path, a .pdf copy.'; inputSchema=@{ type='object'; properties=@{ attachment_name=@{type='string';description='Exact PDF filename, e.g. New Criticism.pdf'}; page_query=@{type='string';description='Optional text to narrow the OneNote page title, section, or notebook'} }; required=@('attachment_name') } }
                     @{ name='list_sections'; description='List OneNote sections with their full path (notebook / section group / section), ID, whether create_page and edit_page may write there, and whether it is a shared Class Notebook area.'; inputSchema=@{ type='object'; properties=@{} } }
                     @{ name='create_page'; description='Create a new page in a OneNote section. Refuses read-only, locked or deleted sections and duplicate titles. Pages in shared Class Notebook areas are visible to other people. Content markup: "## Heading", "- bullet" with two spaces per nesting level, other lines are paragraphs; inline ==highlight==, **bold**, __underline__.'; inputSchema=@{ type='object'; properties=@{ section_id=@{type='string';description='Section ID returned by list_sections'}; title=@{type='string';description='Page title'}; content=@{type='string';description='Page body in the markup described above'} }; required=@('section_id','title','content') } }
-                    @{ name='edit_page'; description='Replace whole lines on an existing page: text, ==highlight==, **bold**, __underline__. Does not add, remove or move lines, edit the title, or delete pages. The page is backed up first, and the edit is refused if the page changed since read_page. Pages in shared Class Notebook areas are visible to other people, so only edit them when the user asked for that page.'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID'}; revision=@{type='string';description='revision value returned by read_page'}; edits=@{type='array';description='Lines to replace';items=@{type='object';properties=@{ find=@{type='string';description='The current line exactly as read_page shows it, including markers'}; replace=@{type='string';description='The new line, using the same markers'} };required=@('find','replace')}} }; required=@('page_id','revision','edits') } }
+                    @{ name='edit_page'; description='Change anything on an existing page. Call read_page first and pass its revision. operations run in order, and line numbers always mean the lines as read_page numbered them: {op:"replace", line, text and/or bullet}; {op:"insert", text, and before, after or under a line (none = end of page)} where text may be several lines in create_page markup; {op:"delete", line} removes the line and everything indented under it; {op:"delete", object} removes a loose image or file; {op:"move", line, before, after or under} moves a line with its sub-lines ("under" indents it); {op:"set_title", text}. The page is backed up first, and the edit is refused if the page changed since read_page. Does not delete whole pages. Pages in shared Class Notebook areas are visible to other people, so only edit them when the user asked for that page.'; inputSchema=@{ type='object'; properties=@{ page_id=@{type='string';description='OneNote page ID'}; revision=@{type='string';description='revision value returned by read_page'}; operations=@{type='array';items=@{type='object';properties=@{ op=@{type='string';enum=@('replace','insert','delete','move','set_title')}; line=@{type='integer'}; before=@{type='integer'}; after=@{type='integer'}; under=@{type='integer'}; text=@{type='string'}; bullet=@{type='boolean'}; object=@{type='string'} };required=@('op')}} }; required=@('page_id','revision','operations') } }
+                    @{ name='list_backups'; description='List the page backups edit_page made, newest first. They are deleted after 14 days.'; inputSchema=@{ type='object'; properties=@{} } }
+                    @{ name='restore_backup'; description='Restore a backup as a new page in the original section, titled with "(restored)". The current page is not touched.'; inputSchema=@{ type='object'; properties=@{ backup=@{type='string';description='Backup name from list_backups or edit_page'} }; required=@('backup') } }
                 )
                 Send-Result $request.id @{ tools = $toolList }
             }
@@ -726,7 +1037,7 @@ while ($null -ne ($line = $script:StdIn.ReadLine())) {
                     # -InputObject keeps zero or one result a JSON list.
                     $data = ConvertTo-Json -InputObject $hits -Depth 10 -Compress
                 } elseif ($name -eq 'read_page') {
-                    $page = Get-PageText ([string]$argumentsObject.page_id)
+                    $page = Get-PageText ([string]$argumentsObject.page_id) -WithLines
                     $data = $page | ConvertTo-Json -Depth 10 -Compress
                 } elseif ($name -eq 'read_attachment') {
                     $page = Read-OneNoteAttachment ([string]$argumentsObject.page_id) ([string]$argumentsObject.attachment_name)
@@ -743,8 +1054,14 @@ while ($null -ne ($line = $script:StdIn.ReadLine())) {
                     $created = New-OneNotePage ([string]$argumentsObject.section_id) ([string]$argumentsObject.title) ([string]$argumentsObject.content)
                     $data = $created | ConvertTo-Json -Depth 10 -Compress
                 } elseif ($name -eq 'edit_page') {
-                    $edited = Edit-OneNotePage ([string]$argumentsObject.page_id) ([string]$argumentsObject.revision) $argumentsObject.edits
+                    $edited = Edit-OneNotePage ([string]$argumentsObject.page_id) ([string]$argumentsObject.revision) $argumentsObject.operations
                     $data = $edited | ConvertTo-Json -Depth 10 -Compress
+                } elseif ($name -eq 'list_backups') {
+                    $backups = Get-BackupRows
+                    $data = ConvertTo-Json -InputObject $backups -Depth 10 -Compress
+                } elseif ($name -eq 'restore_backup') {
+                    $restored = Restore-PageBackup ([string]$argumentsObject.backup)
+                    $data = $restored | ConvertTo-Json -Depth 10 -Compress
                 } else {
                     throw "Unknown tool: $name"
                 }
