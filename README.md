@@ -55,6 +55,17 @@ The course and assignment IDs are the two numbers in the assignment's address (`
 
 If you ask an agent to do this, have it show you the preview and get your approval before it adds `--submit`.
 
+## Quiz tools
+
+`quiz-tools.mjs` adds taking your own Classic Quizzes, which the Canvas MCP package does not offer.
+
+- `get_my_quiz_attempt` shows the quiz settings and, if an attempt is open, its questions and saved answers. It starts nothing.
+- `start_quiz_attempt` starts an attempt. This uses one up and starts any time limit.
+- `save_quiz_answers` saves answers without submitting.
+- `submit_quiz_attempt` submits for grading, which cannot be undone.
+
+Starting and submitting require a confirmation flag, so review what your agent is about to do before approving it. The tools are for entering answers you have chosen; check your class rules about using AI with quizzes. New Quizzes and quizzes that require LockDown Browser are not supported.
+
 ## OneNote tools
 
 - `list_notebooks` lists local notebooks and their page counts.

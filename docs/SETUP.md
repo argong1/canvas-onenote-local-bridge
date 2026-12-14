@@ -33,6 +33,8 @@ Restart Codex and Claude Code to load their tools. Claude Code can also reconnec
 
 The server is filtered to the student role and exposes Canvas course and assignment tools plus student-facing discussion and quiz tools. It enables the server's opt-in tools for uploading and submitting your own assignment work. Canvas permissions still depend on the token and account.
 
+The bridge also adds tools to take your own Classic Quizzes; see Quiz tools in the README.
+
 Irreversible deletion tools are blocked. The setup only checks your profile; it does not submit assignments, post to discussions, start a quiz, or change Canvas content. Assignment submissions may be final or consume an attempt. Review what the agent is about to send and confirm that specific action when prompted.
 
 ## What OneNote access is enabled

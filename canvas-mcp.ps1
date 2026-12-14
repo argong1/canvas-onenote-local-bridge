@@ -3,11 +3,16 @@ $ErrorActionPreference = 'Stop'
 $canvasRoot = Join-Path $env:LOCALAPPDATA 'CanvasOneNoteBridge\canvas'
 $tokenFile = Join-Path $canvasRoot 'canvas-token.xml'
 $baseUrlFile = Join-Path $canvasRoot 'canvas-base-url.txt'
-$server = Join-Path $canvasRoot 'node_modules\.bin\canvas-lms-mcp.cmd'
+$server = Join-Path $canvasRoot 'canvas-server.mjs'
 
 if (-not (Test-Path -LiteralPath $tokenFile) -or -not (Test-Path -LiteralPath $baseUrlFile)) {
     [Console]::Error.WriteLine('Canvas is not configured. Clone the repository and run setup.ps1 first.')
     exit 1
+}
+
+# Node resolves imports from the script's folder, so run copies placed beside node_modules.
+foreach ($file in 'canvas-server.mjs', 'quiz-tools.mjs') {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $canvasRoot -Force
 }
 
 $baseUrl = (Get-Content -LiteralPath $baseUrlFile -Raw).Trim().TrimEnd('/')
@@ -24,7 +29,7 @@ try {
     $env:CANVAS_ENABLE_ASSIGNMENT_SUBMISSION = 'true'
     $env:CANVAS_DESTRUCTIVE_TOOLS = 'block'
     Remove-Item Env:CANVAS_READ_ONLY -ErrorAction SilentlyContinue
-    & $server --base-url $baseUrl --role student --toolsets 'core,student,communication,quizzes' --enable-assignment-submission --destructive-tools=block
+    & node.exe $server
     $serverExitCode = $LASTEXITCODE
 } finally {
     if ($tokenPointer -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($tokenPointer) }
